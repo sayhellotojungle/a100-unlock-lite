@@ -191,6 +191,16 @@ static int a100_gate_notify(struct notifier_block *nb, unsigned long event, void
 			break;
 		/* Whatever we leave programmed must be the safe profile. */
 		a100_card_quiesce(card);
+		/*
+		 * The link ladder belongs to a driver init, not to a boot: the
+		 * next probe re-runs RM's PCIe init, which puts the card's rate
+		 * fields back on Gen2, and the walk has to follow it again. Not
+		 * done for a sleep transition, whose arm below deliberately keeps
+		 * link_walked set - nothing re-applies the Gen2 baseline after a
+		 * resume either, so re-walking there would aim the ladder at a
+		 * baseline that may not be there any more.
+		 */
+		a100_link_reset(card);
 		dev_info(&card->pdev->dev,
 			 "a100_unlock: %s: HBM governor stopped for driver unbind\n",
 			 pci_name(card->pdev));

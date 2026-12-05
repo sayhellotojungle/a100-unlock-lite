@@ -22,7 +22,7 @@ enum gu_unlock_mode {
  * Unlocks of different cards may run concurrently with the same
  * shared firmware.
  */
-int a100_unlock_run(const struct gu_device *device, const struct a100_unlock_shared *shared,
+int a100_unlock_run(struct gu_device *device, const struct a100_unlock_shared *shared,
 		    enum gu_unlock_mode mode);
 
 #endif

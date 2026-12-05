@@ -16,9 +16,23 @@
 
 #include <linux/pci.h>
 
+struct gu_pcie_policy;	/* pcie.h; this layer only ever hands it back to pcie.c */
+
 int  a100_runtime_init(void);
 void a100_runtime_exit(void);
-int  a100_runtime_add(struct pci_dev *pdev);   /* 每张已解锁的卡调用一次；失败不致命，只返回错误 */
+/*
+ * a100_runtime_add() - attach the runtime layer to one unlocked card.
+ * @pdev:  the card, unbound from any driver at the call site
+ * @pcie:  the card's own PCIe policy, i.e. the writable family copy the core
+ *         already narrowed with pcie_gen= and bar1=
+ *
+ * Called once per card, by the core, after its boot transaction succeeded. The
+ * pointer is not copied and not written: it must stay valid and unmodified for
+ * as long as the card is registered, which is what main.c's per-card family
+ * copy guarantees. NULL means "this card has no PCIe ask at all". A failure is
+ * not fatal to the unlock; it is returned, not logged twice.
+ */
+int  a100_runtime_add(struct pci_dev *pdev, const struct gu_pcie_policy *pcie);
 void a100_runtime_remove(struct pci_dev *pdev);
 
 /*

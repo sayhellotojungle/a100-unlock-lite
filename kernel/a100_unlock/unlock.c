@@ -79,6 +79,17 @@ struct unlock_transaction_work {
 	struct gu_reg_write *prepared_writes; /* owned, flattened before firmware starts */
 	bool ecc_enabled;
 	bool ecc_forced; /* ecc=2: write the recipe even when InfoROM declines */
+	/* Index the ECC block starts at, from gu_recipe_prepare(). Guards which
+	 * launches may be replayed after a readback mismatch; not derivable from
+	 * the table's length, because a geometry pair sits after the block. */
+	size_t ecc_start;
+	/* The CMP geometry the Booter could not boot with, and the generation the
+	 * PCIe layer last saw the link at. Both are reported out to main.c: the
+	 * first decides whether the ladder steps one geometry down, the second
+	 * feeds the sysfs status line. */
+	bool booter_timeout;
+	unsigned int link_gen;
+	resource_size_t bar1_len;
 	size_t write_index;
 	unsigned int attempt;
 	u32 frts_lo, frts_hi;
@@ -409,7 +420,7 @@ static int unlock_transaction_unwind(struct unlock_transaction_work *work)
 		work->enabled = false;
 	}
 	free_coherent(work);
-	/* Match the driver core's entry condition, not just BAR/mask cleanup.
+	/* Match the driver core's entry condition, not only BAR/mask cleanup.
 	 * Never release unrelated resources to make this check pass. A bound
 	 * driver keeps its own resources and is not probed again.
 	 */
@@ -1382,6 +1393,8 @@ static int run_privileged_writes(struct unlock_transaction_work *work,
 				 work->attempt > 1 ? "retry" : "first");
 			ret = unlock_transaction_boot(work);
 			if (ret) {
+				if (ret == -ETIMEDOUT)
+					work->booter_timeout = true;
 				for (j = 0; j < count; j++) {
 					u32 seen = 0;
 
@@ -1467,9 +1480,15 @@ static int run_privileged_writes(struct unlock_transaction_work *work,
 			if (matched)
 				break;
 			/* ECC may have changed capacity, and the final tail tears down
-			 * FRTS. Neither kind of batch can be replayed. */
+			 * FRTS. Neither kind of batch can be replayed. The boundary is
+			 * the index prepare() reported rather than the table's length
+			 * minus the ECC length: appending the geometry pair moves the
+			 * end of the table, and with it that subtraction, which would
+			 * let the ECC block's own first launch be replayed on a card
+			 * that carries a pair - the one case where replaying a
+			 * non-idempotent write is the last thing anybody wants. */
 			if (final || (work->ecc_enabled &&
-			    i + count > table->count - work->family->ecc->enabled.count))
+			      i + count > work->ecc_start))
 				break;
 			/* Ordinary configuration is idempotent. A mismatching
 			 * readback after proven halt/cleanup may be retried once.
@@ -1503,6 +1522,64 @@ static int p2p_host_check(struct unlock_transaction_work *work)
 		return GU_RESULT(-EIO);
 	}
 	dev_info(&work->pdev->dev, "a100_unlock: PCIe P2P mailbox permissions and read override enabled\n");
+	return 0;
+}
+
+static int unlock_transaction_link(struct unlock_transaction_work *work)
+{
+	struct pci_dev *pdev = work->pdev;
+	const struct gu_pcie_policy *policy = &work->family->pcie;
+	resource_size_t bar0 = pci_resource_start(pdev, 0);
+	resource_size_t bar1 = 0;
+	unsigned int gen = 0;
+	u64 fb = 0;
+	int ret;
+
+	/* Reported on stage=handoff as bar1_mib=, and reported whether or not this
+	 * module resizes anything: the same field name in the sysfs status line
+	 * means the BAR1 the kernel has, and a handoff line that read 0 for a card
+	 * sitting on a 32 GiB window opened by the firmware would be the one
+	 * reading an operator cannot tell apart from a failed resize. */
+	work->bar1_len = pci_resource_len(pdev, 1);
+	if (!policy->relink && !policy->bar1)
+		return 0;
+	ret = gu_pcie_relink(pdev, work->bar, work->bar_len, policy, &gen);
+	if (ret)
+		pci_warn(pdev, "a100_unlock: stage=link event=baseline-failed ret=%d\n", ret);
+	work->link_gen = gen;
+	if (!policy->bar1)
+		return 0;
+	if (work->family->geometry)
+		fb = work->family->geometry->bytes;
+	ret = gu_pcie_bar1_resize(pdev, work->bar, work->bar_len, policy, true, fb,
+				  &bar1);
+	work->bar1_len = bar1;
+	if (ret)
+		return 0;
+	if (pci_resource_start(pdev, 0) != bar0) {
+		pci_err(pdev, "a100_unlock: stage=bar1 event=bar0-moved from=%#llx to=%#llx; aborting the transaction\n",
+			(u64)bar0, (u64)pci_resource_start(pdev, 0));
+		return -EIO;
+	}
+	return 0;
+}
+
+static int cmp170hx_choose(struct unlock_transaction_work *work,
+			   struct gu_device *device)
+{
+	struct cmp_probe probe;
+	const struct cmp_geometry *geom;
+	const char *reason = "not decided";
+
+	if (work->resume)
+		return 0;
+	cmp170hx_probe(&work->pdev->dev, work->bar, work->bar_len,
+		       work->pdev->device, &probe);
+	geom = cmp170hx_select(&work->pdev->dev, work->pdev->device, &probe,
+			       device->cmp_policy, device->cmp_cfg1,
+			       device->cmp_range, &device->cmp_chosen, &reason);
+	work->family->geometry = geom;
+	device->cmp_geometry = geom;
 	return 0;
 }
 
@@ -1749,7 +1826,7 @@ static int unlock_transaction_flr(struct unlock_transaction_work *work)
 	return 0;
 }
 
-int a100_unlock_run(const struct gu_device *device, const struct a100_unlock_shared *shared,
+int a100_unlock_run(struct gu_device *device, const struct a100_unlock_shared *shared,
 			  enum gu_unlock_mode mode)
 {
 	struct pci_dev *pdev = device->pdev;
@@ -1807,6 +1884,8 @@ int a100_unlock_run(const struct gu_device *device, const struct a100_unlock_sha
 		    ((chip >> 20) & 0x1ff) != work->card->chip)
 			ret = GU_RESULT(-ENODEV);
 	}
+	if (!ret && cmp170hx_is_cmp(pdev->device))
+		ret = cmp170hx_choose(work, device);
 	if (!ret)
 		ret = unlock_transaction_layout(work);
 	if (!ret)
@@ -1833,8 +1912,8 @@ int a100_unlock_run(const struct gu_device *device, const struct a100_unlock_sha
 			 *              against its own mask, so ecc=2 must NOT
 			 *              override it.
 			 *  anything else  InfoROM/carveout could not be read;
-			 *              we do not know what the board wants, so we
-			 *              do not guess either.
+			 *              the board's requirement is unknown, so no
+			 *              ECC write is attempted.
 			 * ecc=1 (auto) never writes ECC after a refusal.
 			 */
 			bool declined = ret == -ENOENT;
@@ -1878,7 +1957,8 @@ int a100_unlock_run(const struct gu_device *device, const struct a100_unlock_sha
 	}
 	if (!ret) {
 		ret = gu_recipe_prepare(work->family, work->ecc_enabled,
-					&work->prepared_writes, &work->privileged.count);
+					&work->prepared_writes, &work->privileged.count,
+					&work->ecc_start);
 		if (!ret)
 			work->privileged.entries = work->prepared_writes;
 	}
@@ -1902,6 +1982,8 @@ int a100_unlock_run(const struct gu_device *device, const struct a100_unlock_sha
 		ret = run_privileged_writes(work, &work->privileged);
 	if (!ret && work->family->p2p)
 		ret = p2p_host_check(work);
+	if (!ret)
+		ret = unlock_transaction_link(work);
 	if (!ret)
 		ret = restore_stock_signature(work);
 	if (!ret)
@@ -1927,6 +2009,19 @@ int a100_unlock_run(const struct gu_device *device, const struct a100_unlock_sha
 	}
 	work->error_reported = false;
 	cleanup = unlock_transaction_unwind(work);
+	/* The geometry ladder may step down only if the Booter timed out AND the
+	 * card is still safe to touch. A retained transaction (the handover was
+	 * refused, so the firmware may still DMA into buffers this module keeps
+	 * until power off) leaves no FLR behind, and a retry would run a second
+	 * full boot transaction against a card already marked retained -
+	 * and, because the FLR did not run, the re-probe would read back the wide
+	 * decode this module itself wrote, answer "already at or above the
+	 * requested decode", and write nothing under a log line that had promised
+	 * a narrower layout. Cold boot is the answer there, not a retry. Hence this
+	 * sits after unwind(), the only place that decides work->retained. */
+	if (cmp170hx_is_cmp(pdev->device))
+		device->cmp_booter_timeout = work->booter_timeout &&
+			work->family->geometry != NULL && !work->retained;
 	if (work->pci_save_attempted) {
 		int saved_ret;
 
@@ -1947,9 +2042,11 @@ int a100_unlock_run(const struct gu_device *device, const struct a100_unlock_sha
 	if (!ret)
 		ret = cleanup;
 	dev_info(&pdev->dev,
-		 "a100_unlock: stage=handoff ret=%d state=%u retained=%u pages=%u/%u cleanup=%d\n",
+		 "a100_unlock: stage=handoff ret=%d state=%u retained=%u pages=%u/%u cleanup=%d geom=%s link_gen=%u bar1_mib=%llu\n",
 		 ret, work->state, work->retained, work->pages_allocated,
-		 work->page_count, cleanup);
+		 work->page_count, cleanup,
+		 work->family->geometry ? work->family->geometry->name : "none",
+		 work->link_gen, (unsigned long long)(work->bar1_len >> 20));
 	if (work->retained) {
 		/* Firmware may still DMA into these buffers: keep them, the device
 		 * reference and this module until the next power off. */

@@ -1,5 +1,6 @@
-> 事实来源：源码 + 一轮真机实测（2026-12-03，转成 A100 80GB PCIe 的 CMP 170HX，
-> Debian 13 / 6.12.118 / 驱动 615.71.09）。实测记录见
+> 事实来源：源码 + 两轮真机实测（2026-12-03：转成 A100 80GB PCIe 的 CMP 170HX，
+> Debian 13 / 6.12.118 / 驱动 615.71.09；2026-12-05：CMP 原生身份 + 64 GiB 几何 +
+> `--pcie-gen 4`）。实测记录见
 > [VALIDATION.md](VALIDATION.md#实测记录2026-12-03)；本文件里标"未验证"的项才是未测的。
 
 # FEATURES — 五项功能的寄存器契约
@@ -156,8 +157,8 @@ l.cuDeviceGet(c.byref(d),0); v=c.c_int(); l.cuDeviceGetAttribute(c.byref(v),0x10
 
 `sm_reconfig=1` 实测 **122**。注意 A100 80GB PCIe 规格表是 108、完整 GA100 die 是 128：
 转换卡的熔丝自己定了一个下限，这个开关在它之上补最后 4 个，所以读数既不是 108 也不是 128。
-`sm_reconfig=0` 时的读数**本仓库还没有记录**——要做这个对照需要改配置后冷启动，
-拿到 118 才算把"4 个"钉死。
+`sm_reconfig=0` 时的读数**本仓库还没有记录**——该对照需要修改配置后冷启动，
+读数 118 才能确认这 4 个单元。
 
 交接表 `ga100_handover[]` 共 13 条：先复位 WPR/MMU-lock 范围
 （`0x1fa808←0`、`0x1fa804←0x1ffff000`、MMU_LOCK_ADDR_HI/LO、`0x1fa80c←0x28`），
@@ -172,7 +173,14 @@ host 写权限（FBPA、XVE、`OPT_BLOCK_PLM(0xd0/0xdc)`、WPR_PLM_C0/D0、MMU_L
 - **表里没有 `WPR_CFG_PLM`，也没有 `FEAT_PLM`**：GA100 的 selector / ECC override 都在 L3 由
   SEC2 payload 写，不需要向 host 打开 feature PLM。多开一个 PLM 只会扩大攻击面并让 handover
   多做无用功。
-- PCIe retraining 与 BAR1 resize 在 gpu-unlock 里各有独立序列，本模块**故意不包含**。
+- PCIe 链路梯队与 BAR1 扩容**不在本表**，但它们并非"不做"：CMP 配方确实做，只是都不在
+  这张交接表里。几何写在 boot 事务尾部的 suffix；BAR1 扩容在交还之前、走内核的资源路径；
+  链路梯队**在运行期层**（`runtime/link.c`），因为 RM 自己的 PCIe init（devinit）会改写
+  boot 时写的 PHY strap 影子，梯队只能在驱动 init **之后**把它们重放一遍。三者的层次、
+  日志词表与回读字段见 [ARCHITECTURE.md §4b](ARCHITECTURE.md)，风险与判读见
+  [RISKS.md R21](RISKS.md)。两项默认关闭（`pcie_gen=0`、`bar1=off`）；链路梯队有真机记录
+  （`event=trained gen=4`），BAR1 扩容没有——实测过的机器 BAR1 窗口是固件预开的，
+  模块自己的 resize 没有被走过。
 - handover **刻意不锁** `0x9a0168`（FBPA config/status PLM）和 `0x9a3c7c`（HBMPLL PLM）：
   运行期层要在那之后继续通过它们写内存时钟与 idle NDIV。全 1 的 PLM 对 host 本来就读作"缺失"，
   所以所有 lock 都用 optional 形式。

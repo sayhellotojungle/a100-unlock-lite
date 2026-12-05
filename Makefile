@@ -45,9 +45,9 @@ SHAREDIR       ?= /usr/share/$(PKG)
 # object list, not this variable, decides what actually links.
 #
 # runtime/ is staged as its own directory: Kbuild links runtime/mclk.o,
-# runtime/hbm.o and runtime/gate.o by that path, so flattening the files into
-# the package root would leave the object list pointing at nothing and dkms
-# would fail to build a module that compiles fine in-tree.
+# runtime/hbm.o, runtime/gate.o and runtime/link.o by that path, so flattening
+# the files into the package root would leave the object list pointing at
+# nothing and dkms would fail to build a module that compiles fine in-tree.
 MODULE_FILES   := $(wildcard kernel/$(MODULE)/*.c) $(wildcard kernel/$(MODULE)/*.h) \
                   kernel/$(MODULE)/Kbuild kernel/$(MODULE)/Makefile kernel/$(MODULE)/dkms.conf
 MODULE_RUNTIME := $(wildcard kernel/$(MODULE)/runtime/*.c) $(wildcard kernel/$(MODULE)/runtime/*.h)
@@ -130,7 +130,7 @@ install-firmware:
 	install -Dm644 firmware/NOTICE.md $(DESTDIR)$(LICENSEDIR)/NOTICE.md
 
 # Boot-time drop-ins. All three initramfs generators are staged; a distro that
-# does not have one of them simply never reads its file.
+# does not have one of them never reads its file.
 install-initramfs:
 	install -Dm644 $(BOOTDIR)/modprobe.conf $(DESTDIR)/etc/modprobe.d/$(PKG).conf
 	install -Dm644 $(BOOTDIR)/dracut.conf $(DESTDIR)/usr/lib/dracut/dracut.conf.d/$(PKG).conf

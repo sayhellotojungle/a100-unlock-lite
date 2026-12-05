@@ -1294,12 +1294,27 @@ static const char *a100_ndiv_src(struct a100_card *card)
 	return "boot";
 }
 
+/*
+ * One line per card, and the only thing between the hardware and
+ * `a100-config status`. Every field is a cached reading or a flag, never a
+ * register access, and the whole line is assembled without the device lock.
+ *
+ * The link fields say three separate things, because they are three separate
+ * questions an operator asks in that order: was a generation asked for
+ * (link_ask), has the ladder run for this driver init (link_walk), and what the
+ * card's own LnkSta reports now (link_gen, 0 = config space never answered).
+ * Keeping them apart is what makes "Gen4 was refused", "Gen4 was not asked for"
+ * and "Gen4 was trained and then lost" three different readings instead of one
+ * ambiguous one. bar1_mib is BAR1 as the kernel sees it: peer access and
+ * GPUDirect Storage reach the framebuffer through it, so its size, not the
+ * driver's capacity report, is what decides whether those two can exist.
+ */
 static int a100_status_line(struct a100_card *card, char *buf, size_t size)
 {
 	bool d0 = card->pdev->current_state == PCI_D0;
 
 	return scnprintf(buf, size,
-			 "pci=%s bound=%d d0=%d mclk=%uMHz ndiv=%u mclk_valid=%d ndiv_src=%s idle=%d fma=%d ecc=%d p2p=%d fb_stopped=%d needs_power_cycle=%d resume_lost=%d",
+			 "pci=%s bound=%d d0=%d mclk=%uMHz ndiv=%u mclk_valid=%d ndiv_src=%s idle=%d fma=%d ecc=%d p2p=%d fb_stopped=%d needs_power_cycle=%d resume_lost=%d link_ask=%u link_walk=%d link_gen=%u bar1_mib=%llu",
 			 pci_name(card->pdev), READ_ONCE(card->bound), d0,
 			 READ_ONCE(card->stat_mhz), READ_ONCE(card->stat_ndiv),
 			 READ_ONCE(card->stat_valid),
@@ -1307,7 +1322,10 @@ static int a100_status_line(struct a100_card *card, char *buf, size_t size)
 			 READ_ONCE(card->idle), READ_ONCE(card->stat_fma),
 			 READ_ONCE(card->stat_ecc), READ_ONCE(card->stat_p2p),
 			 READ_ONCE(card->fb_stopped), READ_ONCE(card->needs_power_cycle),
-			 READ_ONCE(card->resume_lost));
+			 READ_ONCE(card->resume_lost),
+			 READ_ONCE(card->stat_link_ask), READ_ONCE(card->link_walked),
+			 READ_ONCE(card->stat_link_gen),
+			 (unsigned long long)(READ_ONCE(card->stat_bar1) >> 20));
 }
 
 static ssize_t card_status_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
@@ -1781,7 +1799,7 @@ static void a100_card_teardown(struct a100_card *card)
 	a100_card_release(card);
 }
 
-int a100_runtime_add(struct pci_dev *pdev)
+int a100_runtime_add(struct pci_dev *pdev, const struct gu_pcie_policy *pcie)
 {
 	struct a100_card *card;
 	int ret;
@@ -1801,6 +1819,8 @@ int a100_runtime_add(struct pci_dev *pdev)
 	card->ndiv_target = (a100_mclk_ndiv >= A100_NDIV_MIN &&
 			    a100_mclk_ndiv <= A100_NDIV_MAX) ? a100_mclk_ndiv : 0;
 	card->ndiv_applied = -1;
+	/* The PCIe ask, cached before the card is reachable through sysfs. */
+	a100_link_setup(card, pcie);
 
 	if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) ||
 	    pci_resource_len(pdev, 0) < A100_BAR0_MIN_LEN) {
@@ -1845,9 +1865,10 @@ int a100_runtime_add(struct pci_dev *pdev)
 
 	dev_info(&pdev->dev,
 		 "a100_unlock: %s: runtime registered mclk_ndiv=%d hbm_idle_ms=%d hbm_idle_ndiv=%d "
-		 "poll_ms=%d bar0=%#llx\n",
+		 "poll_ms=%d bar0=%#llx link_ask=%u bar1_mib=%llu\n",
 		 pci_name(pdev), a100_mclk_ndiv, a100_hbm_idle_ms, a100_hbm_idle_ndiv,
-		 A100_POLL_MS, (unsigned long long)pci_resource_start(pdev, 0));
+		 A100_POLL_MS, (unsigned long long)pci_resource_start(pdev, 0),
+		 card->stat_link_ask, (unsigned long long)(card->stat_bar1 >> 20));
 	return 0;
 
 err_gate:

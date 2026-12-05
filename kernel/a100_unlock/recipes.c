@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * GA100 (A100 80GB PCIe, devId 0x20B5) recipe.
+ * GA100 recipes: the A100 80GB PCIe (devId 0x20B5) and the CMP 170HX
+ * (devId 0x20C2, and the 10-partition 0x2082 that ships with nothing to open).
  *
  * Derived from gpu-unlock 3.0.0-beta (GPL-2.0-only, Zagitta / ExplorerXie),
  * whose GA100 path was validated on 0x20B5 for the PLM opening. Register and
@@ -12,6 +13,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 
+#include "cmp170hx.h"
 #include "recipes.h"
 #include "registers.h"
 
@@ -229,6 +231,32 @@ static const struct gu_reg_write ga100_handover[] = {
 	GU_HOST_LOCK_OPEN(GU_WPR_PLM_OFFSET),
 };
 
+/* The CMP's handover is the A100's minus three locks, and those three are
+ * exactly what its PCIe path needs afterwards.
+ *
+ * The Gen4 ladder and the BAR1 decoder write 0x8872c (XVE override, the Gen2
+ * clamp), 0x880a8 (XVE link control 2), 0x88610 (XVE BAR1 CYA) and 0x8841c
+ * (XVE REBAR) after the transaction, from the runtime layer on the ladder's
+ * side and from the boot transaction's own tail on the BAR1 side. Closing the
+ * XVE PLM and the two OPT block PLMs here - which is right for the A100, whose
+ * recipe never returns to those blocks - would leave the CMP's link strapped to
+ * whatever the booter left, silently: those four are optional writes, so a
+ * locked register reads back as a refusal that is not reported.
+ *
+ * Everything else is identical, WPR and MMU-lock bookkeeping included. */
+static const struct gu_reg_write ga100_cmp_handover[] = {
+	GU_OPTIONAL(GU_WPR_ADDR_HI_08_OFFSET,   0x00000000),
+	GU_OPTIONAL(GU_WPR_ADDR_LO_04_OFFSET,   0x1ffff000),
+	GU_OPTIONAL(GU_MMU_LOCK_ADDR_HI_OFFSET, 0x00000000),
+	GU_OPTIONAL(GU_MMU_LOCK_ADDR_LO_OFFSET, 0x1ffffff0),
+	GU_OPTIONAL(GU_WPR_CTL_0C_OFFSET,       0x00000028),
+	GU_HOST_LOCK_OPEN(GU_FBPA_PLM_OFFSET),
+	GU_HOST_LOCK_OPEN(GU_WPR_PLM_C0_OFFSET),
+	GU_HOST_LOCK_OPEN(GU_WPR_PLM_D0_OFFSET),
+	GU_HOST_LOCK_OPEN(GU_MMU_LOCK_CFG_PLM_OFFSET),
+	GU_HOST_LOCK_OPEN(GU_WPR_PLM_OFFSET),
+};
+
 static const struct gu_booter sec2_ga100 = {
 	.file = GU_FW_BOOTER_GA100,
 	.launch = GU_SEC2_DIRECT,
@@ -266,13 +294,16 @@ static const struct gu_fuse_layout ga100_fuse = {
 	.tpc_disable = ga100_tpc_disable, .tpc_defect = ga100_tpc_defect,
 };
 
-/* The single recipe of this module: A100 80GB PCIe.
+/* The single A100 recipe of this module: A100 80GB PCIe.
  *  - selectors carry SS0/SS1 (FP64 and full rate);
  *  - privileged is the full GA100 PLM table plus WPR1 down and SM_RECONFIG;
  *  - p2p adds the mailbox permissions and trap 30, verified host side;
  *  - ecc is the 11-write enable block, gated by the module parameter and by
  *    the InfoROM EEN object plus the silicon subrevision;
- *  - link_speed stays 0: no relink and no BAR1 resize in this module.
+ *  - pcie is all zero: this card is not retrained, its BARs are not resized,
+ *    and it has no geometry to write. The board firmware's link and BAR
+ *    assignment is left byte for byte as it was found, which is the contract
+ *    the A100 side of a mixed machine is verified against.
  * gpu-unlock's separate "A100 80GB PCIe" HBM-access family is covered here,
  * because this table is a superset of it. */
 static const struct gu_family ga100_a100 = {
@@ -284,7 +315,54 @@ static const struct gu_family ga100_a100 = {
 	.privileged = GU_WRITE_TABLE(ga100_privileged),
 	.p2p = true,
 	.handover = GU_WRITE_TABLE(ga100_handover),
-	.link_speed = 0,
+	.fw = &ga100_fw,
+	.booter = &sec2_ga100,
+	.loader = NULL,
+	.fwsec_version = 2,
+	.frts = false,
+	.pmu_riscv = false,
+	.feat = &ampere_features,
+	.scrub_via_dmactl = true,
+	.sm_reconfig = true,
+};
+
+/* The CMP 170HX: the same GA100 die under a different SKU, so the Booter, the
+ * payload, the PLM tables, the fuse layout and the ECC block are the A100's
+ * verbatim. Four things make it its own family, and all four are what
+ * cmpunlocker brings up that gpu-unlock does not:
+ *
+ *  - it has a memory geometry to open (family->geometry, filled per card by
+ *    cmp170hx_select() once the card's own two layout words have been read);
+ *  - its VBIOS suppresses the PHY-init block the Gen4 ladder needs, and pins
+ *    the link at Gen2, so it gets the Gen2 strap shadows at boot and the ladder
+ *    afterwards;
+ *  - its BAR1 has to be grown by us to cover a framebuffer the board never
+ *    advertised one for, which needs the XVE decoder writes;
+ *  - its handover therefore leaves the XVE and OPT block PLMs open.
+ *
+ * The pcie members are the ask, not a promise: pcie_gen=0 and bar1=0 zero
+ * link_speed and bar1, the card's own LNKCAP2 fuses cap the ladder, and a link
+ * the card does not own exclusively is refused outright by link_guard() in pcie.c.
+ * What they do not zero is relink and boot_gen: this recipe's Gen2 strap shadows
+ * and the Gen2 retrain are bring-up, not part of the ask, so a CMP gets them on
+ * every boot and prints a baseline-* line to say so. */
+static const struct gu_family ga100_cmp = {
+	.ecc = &ga100_ecc,
+	.name = "GA100 CMP 170HX",
+	.memory = GU_MEMORY_RANGE,
+	.fuse = &ga100_fuse,
+	.selectors = GU_WRITE_TABLE(ampere_selectors),
+	.privileged = GU_WRITE_TABLE(ga100_privileged),
+	.p2p = true,
+	.handover = GU_WRITE_TABLE(ga100_cmp_handover),
+	.pcie = {
+		.relink = &gu_pcie_gen2_straps,
+		.boot_gen = 2,
+		.link_speed = 4,
+		.walks = 3,	/* the reference retries the whole relink 3 times */
+		.replay_e1 = true,
+		.bar1 = &gu_pcie_bar1_decoder,
+	},
 	.fw = &ga100_fw,
 	.booter = &sec2_ga100,
 	.loader = NULL,
@@ -297,13 +375,23 @@ static const struct gu_family ga100_a100 = {
 };
 
 #define GA100_A100(id) { .device = (id), .chip = 0x170, .family = &ga100_a100 }
+#define GA100_CMP(id) { .device = (id), .chip = 0x170, .family = &ga100_cmp }
 
 static const struct gu_card cards[] = {
 	/* A100 80GB PCIe. A CMP 170HX re-flashed with a genuine A100 VBIOS
-	 * enumerates here. The CMP 170HX ids of gpu-unlock are absent on
-	 * purpose: they only make sense with its card-specific memory geometry
-	 * tables, which this module never writes. */
+	 * enumerates here, and gets the A100 treatment: no geometry write,
+	 * because a card that reports itself as an A100 has no hidden FBP pair
+	 * for us to go looking for. */
 	GA100_A100(0x20b5),
+	/* The two CMP 170HX SKUs, named by full device id and never by a
+	 * wildcard: 0x20c2 is the 8 GiB-decoding part with a pair of FBP still
+	 * fused off, 0x2082 the 10 GiB-decoding part that is already using all
+	 * of what it has. Both share the family; which geometry pair, if any,
+	 * each card gets is decided per card from its own CFG1 and LMR, and a
+	 * card the table has no measured pair for is left alone rather than
+	 * assumed (cmp170hx_select()). */
+	GA100_CMP(0x20c2),
+	GA100_CMP(0x2082),
 };
 
 const struct gu_card *gu_card_find(u16 device)
@@ -338,9 +426,11 @@ static bool gu_write_kept(const struct gu_family *family,
  * The executor owns the payload's last slot for the WPR2 restore, so five of
  * the six slots carry configuration writes per launch. */
 int gu_recipe_prepare(const struct gu_family *family, bool ecc_enabled,
-		      struct gu_reg_write **writes, size_t *count)
+		      struct gu_reg_write **writes, size_t *count,
+		      size_t *ecc_start)
 {
 	const struct gu_ecc_recipe *ecc = family->ecc;
+	const struct cmp_geometry *geom = family->geometry;
 	const struct gu_write_table tables[] = {
 		family->selectors,
 		family->privileged,
@@ -348,16 +438,28 @@ int gu_recipe_prepare(const struct gu_family *family, bool ecc_enabled,
 		  .count = family->p2p ? ARRAY_SIZE(p2p_privileged) : 0 },
 		ecc_enabled ? ecc->prepare : (struct gu_write_table) { },
 	};
+	struct gu_reg_write suffix[2] = { };
 	struct gu_reg_write *prepared;
-	size_t prefix = 0, enable_count, total, used = 0, i;
+	size_t prefix = 0, enable_count, suffix_count = 0, total, used = 0, i;
 	size_t slots = family->booter->payload->writes;
 
 	*writes = NULL;
 	*count = 0;
+	*ecc_start = 0;
 	if ((ecc_enabled && !ecc) || slots < 2 || slots > GU_PAYLOAD_MAX_WRITES)
 		return -EINVAL;
 	/* The executor owns the last slot for WPR2 restoration. */
 	slots--;
+	if (geom) {
+		/* Mandatory writes, both read back in full: a geometry the card
+		 * did not take is a card that cannot address its own framebuffer,
+		 * and that is a failed transaction, not a feature to run without. */
+		suffix[0] = (struct gu_reg_write)GU_WRITE(GU_FBPA_CFG1_OFFSET,
+							 geom->fbpa_cfg1);
+		suffix[1] = (struct gu_reg_write)GU_WRITE(GU_LOCAL_MEMORY_RANGE_OFFSET,
+							 geom->range);
+		suffix_count = ARRAY_SIZE(suffix);
+	}
 	for (i = 0; i < ARRAY_SIZE(tables); i++) {
 		size_t j;
 
@@ -372,6 +474,15 @@ int gu_recipe_prepare(const struct gu_family *family, bool ecc_enabled,
 	if (enable_count)
 		prefix = roundup(prefix, slots);
 	total = prefix + enable_count;
+	if (suffix_count)
+		/* Same rule as the ECC block, for the same reason: CFG1 carries
+		 * the width of a partition and LMR its count, so a decoder left
+		 * with one new value and one old one describes a layout no
+		 * silicon implements. Landing the pair at the end also puts it
+		 * after the FBPA and WPR PLMs that admit those two registers were
+		 * opened, which is why cmpunlocker writes them from inside the
+		 * Booter sequence at all rather than from the host. */
+		total = roundup(total, slots) + suffix_count;
 	prepared = kcalloc(total, sizeof(*prepared), GFP_KERNEL);
 	if (!prepared)
 		return -ENOMEM;
@@ -395,7 +506,25 @@ int gu_recipe_prepare(const struct gu_family *family, bool ecc_enabled,
 	if (enable_count)
 		memcpy(prepared + prefix, ecc->enabled.entries,
 		       enable_count * sizeof(*prepared));
+	used = prefix + enable_count;
+	if (suffix_count) {
+		/* Pad with the last real write: repeating one is idempotent, and
+		 * repeating the geometry itself is what is left if there is
+		 * nothing before it, which keeps the pair whole either way. */
+		while (used < total - suffix_count) {
+			prepared[used] = used ? prepared[used - 1] : suffix[0];
+			used++;
+		}
+		memcpy(prepared + used, suffix, sizeof(suffix));
+	}
 	*writes = prepared;
 	*count = total;
+	/* The launches that touch this index or any later one may not be replayed
+	 * on a mismatching readback: the ECC block changes what the memory
+	 * decodes, and everything after it is the geometry pair. Reported as an
+	 * index rather than as a length because the suffix that follows it is not
+	 * part of the ECC block, and the executor would otherwise have to know
+	 * whether one was appended. */
+	*ecc_start = prefix;
 	return 0;
 }

@@ -116,17 +116,26 @@ set options (a value of 'default' removes the key, i.e. follow the module):
   --mclk <MHz>|default              HBM clock; MHz is converted to NDIV
   --hbm-idle <ms>|default           idle time before the HBM clock drops (0 off)
   --hbm-idle-ndiv <n>|default       NDIV used while idle
+  --cmp-geometry auto|off|40|64|80  the CMP 170HX memory layout; auto reads the
+                                    card's own CFG1/LMR and picks the pair
+  --cmp-cfg1 <hex>|default          NV_PFB_FBPA_CFG1 to write instead of the
+                                    measured pair; expert, unverified
+  --cmp-range <hex>|default         NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE likewise
+  --pcie-gen 0|2|3|4|default        generation the CMP link ladder aims at; 0 off
+  --bar1 on|off|default             grow the CMP BAR1 to cover its framebuffer
   --once                            with the three runtime knobs above: write only
                                     /sys/module/${A100_MODULE}/parameters, do not
                                     persist
   --preset unlocked                 fma=on sm_reconfig=on p2p=on ecc=force.
                                     Deliberately no memory clock and no idle
                                     governor: those are experimental and must be
-                                    asked for by name.
+                                    asked for by name. Deliberately no CMP
+                                    geometry, link speed or BAR1 either: those
+                                    change what the card decodes, so name them.
 
-Cold-boot switches (targets, fma, sm_reconfig, p2p, ecc) are read once at module
-init: 'set' only writes the config file, then run '${A100_CLI} apply' and do a
-full power cycle. The runtime knobs (mclk, hbm_idle) are written to sysfs right
+Cold-boot switches (targets, fma, sm_reconfig, p2p, ecc, and the five CMP
+switches above) are read once at module init: 'set' only writes the config file,
+then run '${A100_CLI} apply' and do a full power cycle. The runtime knobs (mclk, hbm_idle) are written to sysfs right
 away and persisted unless --once.
 
 Files this tool owns or edits:
@@ -297,6 +306,17 @@ cmd_set() {
 			took_action=1
 			shift 2
 			;;
+		--cmp-geometry | --cmp-cfg1 | --cmp-range | --pcie-gen | --bar1)
+			[ $# -ge 2 ] || die "$1 needs a value"
+			key=$(a100_normalize_key "${1#--}")
+			value=$2
+			case ${value} in
+			default) pending_delete "${key}" ;;
+			*)       pending_add "${key}" "${value}" ;;
+			esac
+			took_action=1
+			shift 2
+			;;
 		--mclk)
 			[ $# -ge 2 ] || die "--mclk needs a value (MHz, NDIV*27, or default)"
 			set_runtime_arg MCLK_MHZ "$2"
@@ -394,7 +414,7 @@ cmd_set() {
 		local p
 		for p in "${PENDING_PAIRS[@]}"; do
 			[ -n "${p}" ] || continue
-			note "config: ${A100_CONFIG_PREFIX}${p%%=*}=${p#=*}"
+			note "config: ${A100_CONFIG_PREFIX}${p%%=*}=${p#*=}"
 		done
 	fi
 	local d
@@ -572,6 +592,11 @@ status_label() {
 	MCLK_MHZ)      printf 'Memory clock\n' ;;
 	HBM_IDLE_MS)   printf 'HBM idle timeout\n' ;;
 	HBM_IDLE_NDIV) printf 'HBM idle NDIV\n' ;;
+	CMP_GEOMETRY)  printf 'CMP geometry\n' ;;
+	CMP_CFG1)      printf 'CMP CFG1\n' ;;
+	CMP_RANGE)     printf 'CMP LMR\n' ;;
+	PCIE_GEN)      printf 'PCIe link\n' ;;
+	BAR1)          printf 'CMP BAR1\n' ;;
 	*)             printf '%s\n' "$1" ;;
 	esac
 }
@@ -647,6 +672,54 @@ status_readback() {
 		[ -n "${value}" ] && printf 'ndiv=%s\n' "${value}" || printf '\n'
 		return 0
 		;;
+	CMP_GEOMETRY)
+		# The pair this card was given, from the module's own decision line.
+		# There is no live read-back: the runtime layer does not map CFG1 or
+		# LMR, so for this boot the log is the only record there is, and a
+		# card whose line has scrolled out of the ring buffer reads as "-"
+		# rather than as "nothing written".
+		value=$(dmesg_last 'stage=cmp-geometry name=[0-9a-z]+')
+		[ -n "${value}" ] && printf '%s\n' "${value#stage=cmp-geometry }" || printf '\n'
+		return 0
+		;;
+	CMP_CFG1 | CMP_RANGE)
+		# Written inside the boot transaction and never read back by name;
+		# the geometry line above is as close as this tool gets.
+		printf '\n'
+		return 0
+		;;
+	PCIE_GEN)
+		# Three separate fields, because they are three separate questions:
+		# was a generation asked for, has the ladder run for this driver
+		# init, and what does the card's own LnkSta report now. Collapsing
+		# them would make "refused", "not asked for" and "lost again" one
+		# indistinguishable number. See a100_status_line().
+		if status_lines 2>/dev/null; then
+			local ask gen walk
+			ask=$(status_field link_ask || true)
+			gen=$(status_field link_gen || true)
+			walk=$(status_field link_walk || true)
+			if [ -n "${gen}" ]; then
+				printf 'gen=%s asked=%s walked=%s\n' "${gen}" "${ask:--}" "${walk:--}"
+				return 0
+			fi
+		fi
+		value=$(dmesg_last 'stage=link event=trained gen=[0-9]')
+		[ -n "${value}" ] && printf 'gen=%s\n' "${value##*gen=}" || printf '\n'
+		return 0
+		;;
+	BAR1)
+		if status_lines 2>/dev/null; then
+			value=$(status_field bar1_mib || true)
+			[ -n "${value}" ] && { printf 'bar1=%s MiB\n' "${value}"; return 0; }
+		fi
+		# The resize is a boot-transaction write, so the log is the only
+		# record once the runtime layer's cached reading is unavailable;
+		# dmesg_last() stops its match at the number, so the tail is it.
+		value=$(dmesg_last 'stage=bar1 event=result ret=[0-9-]+ size_mib=[0-9]+')
+		[ -n "${value}" ] && printf 'bar1=%s MiB\n' "${value##*size_mib=}" || printf '\n'
+		return 0
+		;;
 	esac
 	printf '\n'
 }
@@ -661,8 +734,9 @@ dmesg_last() {
 }
 
 status_modprobe_targets() {
-	# /etc/modprobe.d/a100-unlock.conf is somebody else's channel; report what is
-	# active there instead of pretending the kernel command line is the whole story.
+	# /etc/modprobe.d/a100-unlock.conf is the other parameter channel; report
+	# what is active there instead of pretending the kernel command line is the
+	# whole story.
 	[ -f "${A100_MODPROBE_FILE}" ] || return 1
 	local line
 	while IFS= read -r line; do
@@ -717,6 +791,7 @@ cmd_status() {
 	printf '%-17s %-24s %-24s %-28s %s\n' "----" "------" "--------" "--------" "----"
 
 	local key cfgv bootv grubv livev readback match pending_note=0
+	local boot_targets=""
 	for key in "${A100_KEYS[@]}"; do
 		cfgv=$(cfg_get "${key}" || true)
 		if [ "${key}" = TARGETS ]; then
@@ -727,6 +802,7 @@ cmd_status() {
 					bootv="(modprobe) ${mp}"
 				fi
 			fi
+			boot_targets=${bootv}
 		else
 			bootv=$(value_seen_in_cmdline "${key}" || true)
 		fi
@@ -748,6 +824,8 @@ cmd_status() {
 		[[ ${match} == ⚠* ]] && pending_note=1
 	done
 
+	status_cards_block "${boot_targets}"
+
 	if [ "${pending_note}" = 1 ]; then
 		echo
 		if [ "${DRY_RUN}" = 1 ]; then
@@ -762,6 +840,92 @@ cmd_status() {
 		note "no TARGETS configured: even loaded, the module names no card and stays inert"
 	fi
 	return 0
+}
+
+# The READBACK column of the table above comes from one file, /sys/kernel/
+# a100_unlock/status, and that file only ever lists the cards the module
+# registered: a card it refused is not in it. On the machine this was
+# written for, three cards were targeted and two were refused before registration
+# (BAR0 unassigned at load time, unlock_transaction_claim), so the table showed a
+# lone p2p=1 read off the third card and every row looked settled while two thirds
+# of the machine had never been written. One row per targeted card, and a count
+# compared against the targets, is the only way that gap shows itself.
+status_cards_block() {	# <targets, as this boot saw them>
+	local raw=${1#'(modprobe) '}
+	[ -n "${raw}" ] || return 0
+	if [ ! -d "${A100_SYSFS_DIR:-}" ]; then
+		printf '\n  cards\n'
+		note "- no ${A100_SYSFS_DIR}: the module is not loaded, so no card is registered"
+		return 0
+	fi
+
+	local -a want=()
+	local bdf have n_want=0 n_have=0 missing=""
+	read -r -a want <<<"$(printf '%s' "${raw}" | tr ',' ' ')" || true
+	have=$(registered_cards)
+
+	printf '\n  cards (%s)\n' "${A100_SYSFS_DIR}"
+	for bdf in ${want[@]+"${want[@]}"}; do
+		[ -n "${bdf}" ] || continue
+		n_want=$(( n_want + 1 ))
+		if [ -n "${have}" ] && grep -qxF "${bdf}" <<<"${have}"; then
+			n_have=$(( n_have + 1 ))
+			printf '    %-14s %s\n' "${bdf}" "$(card_reading "${bdf}")"
+		else
+			missing="${missing} ${bdf}"
+			printf '    %-14s ✗ not registered - the module refused it\n' "${bdf}"
+		fi
+	done
+	# A card with a directory that the targets did not name: possible only when the
+	# modprobe drop-in, not the command line, armed the module.
+	while IFS= read -r bdf; do
+		[ -n "${bdf}" ] || continue
+		if grep -qxF "${bdf}" <<<"$(printf '%s\n' ${want[@]+"${want[@]}"})"; then
+			continue
+		fi
+		printf '    %-14s %s (registered, not in targets)\n' "${bdf}" "$(card_reading "${bdf}")"
+	done <<<"${have}"
+
+	# What this boot was handed, straight out of the module's own sysfs echo.
+	# Comparing it with the config file catches drift between the two (a hand
+	# edited bootloader, or a `set` that was never applied); it is not a
+	# resolution, so an entry the module found no device for is still listed here
+	# and shows up separately as `no supported card at` in dmesg. Comparing only
+	# makes sense when the operator wrote BDFs: the id form is meant to differ.
+	local bdf_form=1 accepted wanted accepted_sorted
+	for bdf in ${want[@]+"${want[@]}"}; do
+		[[ ${bdf} =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$ ]] || bdf_form=0
+	done
+	if [ "${bdf_form}" = 1 ] && accepted=$(module_targets); then
+		accepted_sorted=$(printf '%s\n' ${accepted} | sort | tr '\n' ' ' | sed 's/^ *//;s/ \.$//;s/ \+$//')
+		wanted=$(printf '%s\n' ${want[@]+"${want[@]}"} | sort | tr '\n' ' ' | sed 's/^ *//;s/ \.$//;s/ \+$//')
+		if [ -n "${accepted_sorted}" ] && [ "${accepted_sorted}" != "${wanted}" ]; then
+			note "this boot was handed: ${accepted_sorted}"
+			note "     (differs from the config file: run '${A100_CLI} apply' and cold boot, or check for a hand-edited bootloader)"
+		fi
+	fi
+
+	note "${n_have} of ${n_want} targeted card(s) registered"
+	if [ "${n_have}" != "${n_want}" ]; then
+		note "absent:${missing} - the READBACK column above describes the registered cards only"
+		note "why: dmesg | grep '${A100_MODULE}:' - a card missing here usually means its BAR0 was"
+		note "     not assigned when the module loaded, i.e. the module ran ahead of whatever gives"
+		note "     the card its BAR layout (see docs/VALIDATION.md, boot order)"
+	fi
+	return 0
+}
+
+# The fields an operator actually reads, for one card rather than the machine.
+# link_gen and bar1_mib are here because they are the two numbers the boot
+# transaction cannot answer for: the link is retrained after the driver loads,
+# and BAR1 is what the kernel finally managed to allocate for it.
+card_reading() {	# <bdf>
+	local bdf=$1 f v row=""
+	for f in bound d0 fma ecc p2p mclk ndiv_src link_gen bar1_mib; do
+		v=$(card_field "${bdf}" "${f}" || true)
+		row+=" ${f}=$(dash_or "${v}" '-')"
+	done
+	printf '%s\n' "${row# }"
 }
 
 # The match column is the diff hint: three views of the same switch (config,
@@ -806,8 +970,8 @@ status_match_runtime() {
 	# An absent key means "follow the module default", not "0", so the value to
 	# compare against is the module's own default. Comparing an empty string
 	# against whatever the knob happens to hold makes every unconfigured row
-	# report drift at every boot, and a warning that is always on is a warning
-	# nobody reads. Both sides are already in the operator's unit here:
+	# report drift at every boot, and a warning that is always on stops being
+	# read. Both sides are already in the operator's unit:
 	# value_seen_in_module_param renders NDIV back into MHz.
 	if [ -z "${cfgv}" ]; then
 		want=$(a100_runtime_default "${key}") || return 1
@@ -830,7 +994,7 @@ status_match_runtime() {
 
 # --------------------------------------------------------------------- apply
 # The bootloader backend this CLI is willing to write. Anything else is refused
-# with what was seen, because guessing a bootloader is how a machine becomes
+# with what was seen, because a guessed bootloader write is how a machine becomes
 # unbootable.
 BACKEND=""
 BACKEND_TOOL=""
@@ -957,7 +1121,7 @@ cmd_apply() {
 	note "run      ${BACKEND_TOOL} (backend: ${BACKEND})"
 
 	# 5. approval. --dry-run stops here without asking; a non-terminal stdin
-	# without --yes stops too, because a prompt nobody can answer would hang.
+	# without --yes stops too, because a prompt that cannot be answered would hang.
 	if [ "${DRY_RUN}" = 1 ]; then
 		step "dry-run: no file was written and ${BACKEND_TOOL} was not run"
 		return 0
@@ -987,7 +1151,7 @@ cmd_apply() {
 	# nothing but the generated file. That sequence is the library's own, shared
 	# with packaging/remove.sh's a100_boot_strip, so a rollback there cannot drift
 	# away from a rollback here. A100_LAST_BACKUP is pre-set to the name the
-	# operator was just shown, so the backup really is the one that was announced.
+	# operator before the write, so the backup really is the one that was announced.
 	A100_BACKEND_TOOL=${BACKEND_TOOL}
 	A100_LAST_BACKUP=${backup}
 	if ! a100_grub_commit ${APPLY_EXPECTED[@]+"${APPLY_EXPECTED[@]}"}; then
@@ -1102,6 +1266,249 @@ compare_with_cmdline() {
 	printf '0\n'
 }
 
+# --------------------------------------------------------- verify: PCIe asks
+#
+# Judgement on the two asks that are not one register write: pcie_gen= walks a
+# Gen3 -> E1 -> Gen4 ladder from the runtime layer, after the driver's own PCIe
+# init, and bar1= moves a BAR before the driver binds. Neither is proven by its
+# parameter having arrived, so this reads what the module said and what the card
+# reports now. The reason lines matter as much as the verdict: "the card's fuses
+# stop at Gen2", "the card does not own its upstream port" and "no rung above
+# Gen2 held" are three different answers, and an operator who is told only
+# "Gen4 missing" will go blame the slot, the BIOS or the cable.
+verify_pcie() {	# <the whole dmesg text>
+	local log=$1 lines line key stage bdf evs who ask bar1_on=0 link_seen=0 bar1_seen=0
+	local keep_line mib covers gen walk bar1_boot prev
+	# Patterns in variables, not inline. bash treats an unquoted =~ operand as
+	# a regex, but the moment any part of it is quoted that part becomes a
+	# literal, and these patterns contain characters that are routinely quoted
+	# by mistake: ( ) | {n,m}. Written once as a variable and referenced
+	# unquoted, a call site cannot change their meaning by quoting part of one.
+	# The library writes its patterns inline and unquoted (status_field()), which
+	# is equivalent; four patterns in one function are held as variables so that
+	# quoting one by mistake cannot silently change the match.
+	local re_bdf='([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]).*stage=(link|bar1).*event=([a-z0-9-]+)'
+	local re_bare='stage=(link|bar1).*event=([a-z0-9-]+)'
+	local re_bar1='size_mib=([0-9]+).*covers_fb=([01])'
+	local re_done='ret=(-?[0-9]+).*lnksta_gen=([0-9]+)'
+
+	ask=$(value_seen_in_cmdline PCIE_GEN || true)
+	[ -n "${ask}" ] || ask=$(cfg_get PCIE_GEN || true)
+	case ${ask} in '' | *[!0-9]*) ask=0 ;; esac
+	# The boot's own value where the kernel has one: a bar1= that did not
+	# reach this boot produced no writes, and blaming it on the resize would
+	# be wrong. value_seen_in_cmdline() already maps 1/0 back to on/off.
+	bar1_boot=$(value_seen_in_cmdline BAR1 || true)
+	[ -n "${bar1_boot}" ] || bar1_boot=$(cfg_get BAR1 || true)
+	[ "${bar1_boot}" = on ] && bar1_on=1
+
+	# One entry per card per stage, holding every event that card produced
+	# this boot, in the order the module printed them, each one padded with a
+	# space on both sides so the branches below can match ' event ' and cannot
+	# read 'baseline-trained' as 'trained'. Lines with no BDF in them are
+	# collected under 'all' rather than dropped: a module that logged without
+	# naming a device still said something.
+	#
+	# The boot transaction's own baseline gets a bucket of its own. The CMP
+	# recipe carries a Gen2 baseline unconditionally (pcie.c's relink table and
+	# boot_gen), so every CMP boot prints a baseline-* line whether or not the
+	# operator asked for anything; lumping those in with the ladder's events made
+	# the classifier attribute a boot-transaction line to the ladder, and on
+	# pcie_gen=0 + bar1=on it reported "unclassified events" for a card whose
+	# only link news was the baseline it was always going to have.
+	local -A events=()
+	local -A detail=()
+	# Small pipeline, and the whole ring buffer was already captured by the
+	# caller: grep here sees a few hundred bytes, so it cannot SIGPIPE.
+	lines=$(printf '%s\n' "${log}" | grep -E 'stage=(link|bar1)' 2>/dev/null || true)
+	while IFS= read -r line; do
+		[ -n "${line}" ] || continue
+		if [[ ${line} =~ $re_bdf ]]; then
+			stage=${BASH_REMATCH[2]}
+			bdf=${BASH_REMATCH[1],,}
+			evs=${BASH_REMATCH[3]}
+		elif [[ ${line} =~ $re_bare ]]; then
+			stage=${BASH_REMATCH[1]}
+			bdf=all
+			evs=${BASH_REMATCH[2]}
+		else
+			continue
+		fi
+		[ -n "${bdf}" ] || bdf=all
+		[[ ${evs} == baseline-* ]] && stage=boot
+		key="${stage}|${bdf}"
+		prev=${events[${key}]:-}
+		events[${key}]="${prev} ${evs} "
+		# Two events are kept with their whole line, because the number
+		# that matters to the operator is in the line and not in the event
+		# name: the BAR1 size and what it would have to cover, and the
+		# runtime layer's own summary of what the ladder ended with. They
+		# belong to this card's own line, not to whichever card spoke last.
+		case ${evs} in
+		result | ladder-done) detail[${key}]=$line ;;
+		esac
+	done <<<"${lines}"
+
+	# Nothing to say when this boot logged nothing about the link and the
+	# configuration asked for nothing. A machine with no stage=link line at all
+	# is normal for an A100 recipe, which relinks nothing.
+	if [ ${#events[@]} -eq 0 ] && [ "${ask}" -lt 3 ] && [ "${bar1_on}" != 1 ]; then
+		return 0
+	fi
+
+	# link first, then bar1, then the boot transaction's own baseline: the link
+	# is the request the operator typed, the BAR1 is the write the transaction did
+	# on the way, and the baseline is what the recipe does whether or not
+	# anything was requested. A report that led with the last one would read as a
+	# different tool.
+	for stage in link bar1 boot; do
+		for key in $(printf '%s\n' "${!events[@]}" | LC_ALL=C sort); do
+			[ "${key%%|*}" = "${stage}" ] || continue
+			bdf=${key#*|}
+			evs=${events[${key}]}
+			who=""
+			[ "${bdf}" = all ] || who=" on ${bdf}"
+			if [ "${stage}" = link ]; then
+				link_seen=1
+				if [[ ${evs} == *' trained '* ]]; then
+					r_ok "the link trained at the generation asked for${who}"
+				elif [[ ${evs} == *' already-there '* ]]; then
+					r_ok "the link was already at the generation asked for${who}"
+				elif [[ ${evs} == *' capped '* || ${evs} == *' settling '* ]]; then
+					r_warn "the link trained below the ask${who}: the port above the card caps it, not the card (fuses allow more, the slot does not)"
+				elif [[ ${evs} == *' staying-at-gen2 '* || ${evs} == *' fuse-capped '* ]]; then
+					r_warn "the card's own speed fuses stop at Gen2${who}: the ladder was capped before it started"
+				elif [[ ${evs} == *' ladder-skipped '* ]]; then
+					r_warn "the ladder was skipped${who}: the card does not own its upstream port alone, and a retrain drops every device on that link"
+				elif [[ ${evs} == *' priv-refused '* ]]; then
+					# Ahead of the fallback branch on purpose: this
+					# one explains the fallback. The XVE override
+					# write did not survive, which means the
+					# driver's own init had taken the window back
+					# and every PHY-side write of the ladder went
+					# nowhere. The fix is the placement, not the
+					# slot, the cable or the BIOS.
+					r_warn "the ladder's privileged window was gone${who}: the PHY-side writes were dropped, so no rung above Gen2 could be reached"
+				elif [[ ${evs} == *' ask-refused '* ]]; then
+					# Ahead of the fallback branch, like
+					# priv-refused, because this one also explains
+					# it rather than being it. The target speed was
+					# written and did not read back, so the retrain
+					# ran with at least one end not asking for that
+					# speed; a speed change is only possible for a
+					# speed both ends ask for, so the rung's refusal
+					# that follows says nothing about the slot. The
+					# register's other owner is the question, and on
+					# a port pcie_bwctrl is bound to, that owner is
+					# the kernel.
+					r_warn "the ask did not survive the write${who}: the target speed did not read back on both ends, so the refusal that followed is evidence about that register, not about the slot"
+				elif [[ ${evs} == *' config-space-lost '* ]]; then
+					# Ahead of the fallback branch too: this is
+					# the walk losing the card's own config space
+					# mid-retrain. The link did not decline a
+					# rung, the device stopped answering, and
+					# "the port caps the rate" would send the
+					# operator to the wrong device.
+					r_warn "the card's config space stopped answering mid-walk${who}: the link came down under the walk and did not come back, so no single rung can be identified as the one that failed. Cold boot before reading anything else"
+				elif [[ ${evs} == *' fallback '* || ${evs} == *' rung-refused '* || ${evs} == *' nothing-above-gen2 '* || ${evs} == *' rung-lost '* ]]; then
+					r_warn "no rung above Gen2 held${who}: the card keeps the Gen2 baseline the boot transaction trained"
+				elif [[ ${evs} == *' no-bridge '* ]]; then
+					r_warn "no upstream PCIe port${who}: the link was left exactly as the firmware trained it"
+				elif [[ ${evs} == *' ladder-done '* ]]; then
+					# The runtime layer prints this one whatever the
+					# ladder decided, so seeing only it means the
+					# verdict lines have scrolled out of the ring
+					# buffer. Its ret= is still worth reporting: it
+					# separates "refused" from "never got as far as a
+					# register", and the live reading below is the
+					# other half of the answer.
+					keep_line=${detail[${key}]:-}
+					if [[ ${keep_line} =~ $re_done ]]; then
+						r_warn "the ladder ran and the log no longer carries its verdict${who}: the runtime layer reported ret=${BASH_REMATCH[1]} with LnkSta at gen${BASH_REMATCH[2]}"
+					else
+						r_warn "the ladder ran and the log no longer carries its verdict${who}: ${keep_line}"
+					fi
+				else
+					r_warn "unclassified stage=link events${who}:${evs}"
+				fi
+			elif [ "${stage}" = bar1 ] && [ "${bar1_on}" = 1 ]; then
+				bar1_seen=1
+				if [[ ${evs} == *' failed '* ]]; then
+					r_fail "the BAR1 resize failed${who}: peer access and GPUDirect Storage cannot be expected on this card"
+				elif [[ ${evs} == *' skipped '* ]]; then
+					r_warn "the module logged a bar1=off resize${who} while the configuration asks for bar1=on: the token did not reach this boot"
+				elif [[ ${evs} == *' unavailable '* ]]; then
+					r_warn "no resizable BAR${who}: the firmware or the host bridge refuses it, so BAR1 stays as the BIOS sized it"
+				elif [[ ${evs} == *' result '* ]]; then
+					keep_line=${detail[${key}]:-}
+					if [[ ${keep_line} =~ $re_bar1 ]]; then
+						mib=${BASH_REMATCH[1]}
+						covers=${BASH_REMATCH[2]}
+						if [ "${covers}" = 1 ]; then
+							r_ok "BAR1 is ${mib} MiB and covers the framebuffer${who} (peer mappings and GDS direct I/O have a window)"
+						else
+							r_warn "BAR1 is ${mib} MiB${who}, below the framebuffer it would have to cover: peer access and GPUDirect Storage are limited by that window, not by this module"
+						fi
+					else
+						# The line exists and says `result`, so the
+						# resize ran; a missing size means the
+						# module changed its format, not that the
+						# window is small.
+						r_warn "a stage=bar1 event=result line names no size (ret and size_mib expected): ${keep_line}"
+					fi
+				elif [[ ${evs} == *' bar0-moved '* ]]; then
+					# The resize moved BAR0 out from under the
+					# transaction that was using it, which
+					# aborts the unlock: worth naming, because
+					# the symptom the operator sees is "the card
+					# never unlocked", not "BAR1".
+					r_fail "the BAR1 resize moved BAR0${who}: the transaction aborted rather than continue with a stale window"
+				fi
+			elif [ "${stage}" = boot ]; then
+				# The boot transaction's own Gen2 baseline. The CMP
+				# recipe asks for it unconditionally, so it appears
+				# on every CMP boot and says nothing about whether a
+				# ladder was requested; it is kept in its own bucket
+				# for that reason. Reported as a fact rather than a
+				# verdict on the request, except where the baseline
+				# itself failed: that means the card kept the state
+				# the firmware trained, and every later link reading
+				# has to be interpreted against it.
+				if [[ ${evs} == *' baseline-refused '* ]]; then
+					r_warn "the boot transaction could not train its own Gen2 baseline${who}: the link keeps whatever the firmware left it on, and any later link reading has to be read against that"
+				elif [[ ${evs} == *' baseline-skipped '* ]]; then
+					r_warn "the boot transaction skipped the Gen2 baseline${who}: the card does not own its upstream port alone, so the recipe's relink straps were written without a retrain"
+				elif [[ ${evs} == *' baseline-ignored '* ]]; then
+					r_warn "the recipe's boot generation is outside 2..4${who}: the strap mirrors were written and no retrain was attempted"
+				else
+					r_ok "the boot transaction trained this card's link to the Gen2 baseline the recipe asks for${who}"
+				fi
+			fi
+		done
+	done
+
+	if [ "${bar1_on}" = 1 ] && [ "${bar1_seen}" = 0 ]; then
+		r_warn "bar1=on but the log has no stage=bar1 line: the resize is a boot-transaction write, so a card that never reached that stage, or a bar1= that did not survive to this boot, leaves nothing behind"
+	fi
+
+	if [ "${ask}" -ge 3 ] && [ "${link_seen}" = 0 ]; then
+		r_warn "pcie_gen=${ask} but the log has no ladder line: the ladder runs from the runtime layer once nvidia is bound, so a card whose driver never loaded, or whose fuses name no generation, leaves no line at all. A baseline-* line is not a ladder line"
+	fi
+	# The live reading, which is the only number here that survives a driver
+	# reload, a BIOS retrain or an hour of uptime.
+	if [ "${ask}" -ge 3 ] && status_lines 2>/dev/null; then
+		gen=$(status_field link_gen || true)
+		walk=$(status_field link_walk || true)
+		case ${gen} in '' | *[!0-9]*) gen='' ;; esac
+		if [ -n "${gen}" ] && [ "${gen}" -ge "${ask}" ]; then
+			r_ok "the card's LnkSta reports Gen${gen} right now"
+		elif [ -n "${gen}" ] && [ "${walk}" = 1 ]; then
+			r_warn "the card's LnkSta reports Gen${gen}, below the Gen${ask} asked for, and link_walk=1: the ladder ran and the link is not there now"
+		fi
+	fi
+	return 0
+}
+
 # -------------------------------------------------------------------- verify
 cmd_verify() {
 	cfg_load
@@ -1124,7 +1531,7 @@ cmd_verify() {
 		done < <(cmdline_tokens 2>/dev/null || true)
 	fi
 
-	# 1. the module is where it has to be, not just where dkms claims it is
+	# 1. the module is where it has to be, not only where dkms claims it is
 	local loaded
 	loaded=$(query_module_loaded)
 	case ${loaded} in
@@ -1163,7 +1570,7 @@ cmd_verify() {
 	fi
 
 	# 2. the boot transaction, from the module's own log lines
-	local log unlocked pass_line
+	local log unlocked
 	log=$(dmesg_text)
 	unlocked=$(printf '%s\n' "${log}" | grep -c "${A100_MODULE}: unlocked" 2>/dev/null || true)
 	[ -n "${unlocked}" ] || unlocked=0
@@ -1178,16 +1585,34 @@ cmd_verify() {
 			r_warn "the log has no '${A100_MODULE}: unlocked'"
 		fi
 	fi
-	pass_line=$(printf '%s\n' "${log}" | grep -o -E 'pass=[0-9]+/[0-9]+' 2>/dev/null | tail -1 || true)
-	if [ -n "${pass_line}" ]; then
-		local good=${pass_line#pass=}
-		local a=${good%%/*} b=${good##*/}
-		if [ "${a}" = "${b}" ]; then
-			r_ok "transaction steps ${pass_line}"
-		else
-			r_fail "transaction steps ${pass_line}: not all of them passed"
+	# One pass counter per card: on a mixed machine the last line in the ring
+	# buffer belongs to one card only, and reading it as the verdict for all of
+	# them would let a card that failed half its writes report a clean boot.
+	local -A last_pass=()
+	local pass_lines key pv a b seen=0
+	pass_lines=$(printf '%s\n' "${log}" | grep -E 'pass=[0-9]+/[0-9]+' 2>/dev/null || true)
+	while IFS= read -r line; do
+		[ -n "${line}" ] || continue
+		if [[ ${line} =~ ([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]).*\ pass=([0-9]+)/([0-9]+) ]]; then
+			last_pass["${BASH_REMATCH[1],,}"]="${BASH_REMATCH[2]}/${BASH_REMATCH[3]}"
+		elif [[ ${line} =~ pass=([0-9]+)/([0-9]+) ]]; then
+			last_pass[all]="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
 		fi
-	elif [ "${armed}" = 1 ] && [ -n "${log}" ]; then
+	done <<<"${pass_lines}"
+	for key in $(printf '%s\n' "${!last_pass[@]}" | LC_ALL=C sort); do
+		pv=${last_pass[${key}]}
+		a=${pv%%/*}
+		b=${pv##*/}
+		seen=1
+		if [ "${a}" = "${b}" ]; then
+			if [ "${key}" = all ]; then r_ok "transaction steps pass=${pv}"
+			else r_ok "transaction steps pass=${pv} on ${key}"; fi
+		else
+			if [ "${key}" = all ]; then r_fail "transaction steps pass=${pv}: not all of them passed"
+			else r_fail "transaction steps pass=${pv} on ${key}: not all of them passed"; fi
+		fi
+	done
+	if [ "${seen}" = 0 ] && [ "${armed}" = 1 ] && [ -n "${log}" ]; then
 		r_warn "the log holds no pass=M/M line (has the ring buffer scrolled past it? look again after a reboot)"
 	fi
 	# Matched in the shell, not through a pipe: ${log} is the whole ring buffer
@@ -1201,13 +1626,20 @@ cmd_verify() {
 	# "runtime layer ready (...)", so matching "runtime layer" warned on every
 	# healthy boot. Only the two messages the module prints when it gives up are
 	# failures, and ready is worth confirming out loud.
-	if [[ ${log} == *"runtime layer unavailable"* ]] 		|| [[ ${log} == *"runtime layer did not attach"* ]]; then
+	if [[ ${log} == *"runtime layer unavailable"* ]] ||
+		[[ ${log} == *"runtime layer did not attach"* ]]; then
 		r_fail "the log says the runtime layer did not come up: the mclk / hbm_idle knobs are dead"
 	elif [[ ${log} == *"runtime layer ready"* ]]; then
 		r_ok "runtime layer is up (mclk / hbm_idle available)"
 	fi
 
-	# 3. configuration vs this boot
+	# 3. the two asks that outlive the boot transaction: the link ladder and
+	# the BAR1 resize. Skipped silently when neither was asked for.
+	if [ -n "${log}" ]; then
+		verify_pcie "${log}"
+	fi
+
+	# 4. configuration vs this boot
 	local -a differing=()
 	local key cfgv bootv
 	for key in "${A100_KEYS[@]}"; do
@@ -1230,7 +1662,7 @@ cmd_verify() {
 		done
 	fi
 
-	# 4. the initramfs has to carry the module, or nvidia binds first
+	# 5. the initramfs has to carry the module, or nvidia binds first
 	local -a images=()
 	local img
 	for img in "${A100_ROOT}"/boot/initramfs-"${A100_KERNEL_RELEASE}".img \
@@ -1269,7 +1701,7 @@ cmd_verify() {
 		fi
 	fi
 
-	# 5. the other channel, which this CLI never edits
+	# 6. the other channel, which this CLI never edits
 	if status_modprobe_targets >/dev/null 2>&1; then
 		r_warn "${A100_MODPROBE_FILE} carries an effective options line (targets=...); that is a second channel whose parameters stack with this tool's - removing it is the installer's job"
 	fi

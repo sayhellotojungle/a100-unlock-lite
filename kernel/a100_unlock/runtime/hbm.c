@@ -481,6 +481,17 @@ void a100_hbm_work(struct work_struct *work)
 	ret = a100_mclk_maintain(card);
 	if (!ret)
 		ret = a100_hbm_sample(card, now);
+	/*
+	 * The link ladder last, and inside card->lock: both it and the clock
+	 * maintenance above are serialised by that lock, so a retrain can never
+	 * overlap a clock transition, and running it here keeps the walk away
+	 * from the write that may still be settling. Its own arming timer is what
+	 * keeps it off the polls that run while the driver is still initialising.
+	 */
+	a100_link_maintain(card, now);
+	/* A walk may have slept for seconds; everything below timestamps with
+	 * `now`, so it has to stop being the instant this function began. */
+	now = ktime_get_ns();
 	a100_card_update_status(card);
 	mutex_unlock(&card->lock);
 	a100_hbm_log(card, ret, now);

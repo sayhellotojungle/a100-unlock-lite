@@ -305,6 +305,27 @@ struct a100_card {
 	u64 sampled, quiet_since;
 	bool baseline;
 
+	/*
+	 * PCIe link (link.c). `link` is the core's own policy for this card -
+	 * the writable family copy main.c already narrowed with pcie_gen= and
+	 * bar1= - and it is stable and unmodified for as long as this card is
+	 * registered. Only link.c ever dereferences it; everything else here
+	 * works from the cached copies below, which is what keeps the sysfs
+	 * paths free of the core's headers.
+	 *
+	 * link_walked is per driver init, not per boot: nvidia's devinit puts
+	 * LINK_CONFIG_0 back on Gen2 every time it probes, so a rebind has to
+	 * walk the ladder again (see a100_link_reset()). link_boot_ns is when
+	 * the gate first saw the firmware up, i.e. when the arming timer for the
+	 * walk started; 0 = not armed yet.
+	 */
+	const struct gu_pcie_policy *link;
+	bool link_walked;
+	u64 link_boot_ns;
+	unsigned int stat_link_ask;	/* policy ask, cached at add(): 0 = none */
+	unsigned int stat_link_gen;	/* what LnkSta reports, 0 = unknown */
+	resource_size_t stat_bar1;	/* BAR1 as the kernel sees it, 0 = unknown */
+
 	/* Gate / work bookkeeping, read without locks for logging. */
 	bool bound, paused, stopping, boot_seen;
 	/*
@@ -430,6 +451,21 @@ int  a100_mclk_target_ndiv(struct a100_card *card);
  * rate-limited logger. */
 int  a100_mclk_maintain(struct a100_card *card);
 void a100_card_update_status(struct a100_card *card);
+
+/* ------------------------------------------------------------------ */
+/* link.c - the Gen3 -> E1 -> Gen4 ladder, walked after the driver init */
+/* ------------------------------------------------------------------ */
+
+/* Takes the card's PCIe ask and caches what the sysfs summary reports without
+ * touching hardware. Called by a100_runtime_add() before the card is listed. */
+void a100_link_setup(struct a100_card *card, const struct gu_pcie_policy *pcie);
+/* The poll-work hook: refreshes the cached link reading and, once the driver's
+ * own PCIe init has had its say, walks the ladder. Requires a successful gate
+ * and card->lock. @now is the poll work's own timestamp. */
+void a100_link_maintain(struct a100_card *card, u64 now);
+/* Forget that the ladder ran, so the next driver init walks it again. Called
+ * from the bus notifier's unbind edge, with the pci device lock held. */
+void a100_link_reset(struct a100_card *card);
 
 /* ------------------------------------------------------------------ */
 /* hbm.c - the poll work, the idle governor and the PM notifier        */
