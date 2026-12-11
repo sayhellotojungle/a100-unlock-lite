@@ -3,10 +3,12 @@
 #define A100_UNLOCK_RECIPES_H
 #include "payload.h"
 #include "memory.h"
+#include "pcie.h"
 #include <linux/types.h>
 
 struct pci_dev;
 struct device;
+struct cmp_geometry;
 
 /* Firmware blobs live in a directory of their own, which is what the image
  * hooks copy into the initramfs (see packaging/boot/dracut.conf) and what
@@ -99,9 +101,19 @@ struct gu_family {
 	 *           Deliberately leaves 0x9a0168 and 0x9a3c7c open: the runtime
 	 *           layer's memory-clock and HBM-idle NDIV writes depend on them. */
 	struct gu_write_table selectors, privileged, handover;
-	/* PCIe generation to retrain to. Always 0 here: this module has no
-	 * relink path (pcie.c is not built), the field only records that fact. */
-	u8 link_speed;
+	/* PCIe policy of this family: the Gen2 strap shadows and baseline the
+	 * boot transaction applies, the generation the runtime layer may ladder
+	 * to, and the XVE decoder that makes a large BAR1 possible. All zero for
+	 * the A100 recipe, which leaves the board's link and BARs exactly as the
+	 * firmware trained them; see pcie.h. main.c narrows these per card (the
+	 * pcie_gen and bar1 parameters zero them) on the writable copy, never on
+	 * this table. */
+	struct gu_pcie_policy pcie;
+	/* The CMP 170HX memory-geometry pair to append to the privileged
+	 * sequence, decided per card by cmp170hx_select() and set by unlock.c on
+	 * the writable copy. NULL, which is every A100 and every card left
+	 * alone, writes nothing: the card keeps its fused decode. */
+	const struct cmp_geometry *geometry;
 	const struct gu_fw_desc *fw;
 	const struct gu_booter *booter;
 	const char *loader; /* NULL: GA100 has no stock GSP-FRTS to launch */
@@ -140,8 +152,20 @@ const struct gu_card *gu_card_find(u16 device);
 /* Allocates the complete privileged sequence; caller owns *writes. Takes the
  * card's writable family copy so the module parameters decide, by emptying
  * selectors, p2p and ecc and by dropping the SM-RECONFIG group, how much of
- * the recipe is assembled. */
+ * the recipe is assembled. When family->geometry is set - a CMP 170HX whose own
+ * two layout words cmp170hx_select() accepted - the CFG1/LMR pair is appended
+ * as the last launch of the sequence, kept whole in one Booter invocation: the
+ * PLMs that admit those two registers are opened by the same launch, and the
+ * geometry has to be settled before anything builds a WPR against the top of
+ * the framebuffer.
+ *
+ * *ecc_start reports the index the ECC block begins at, or *count when there is
+ * no ECC block. The executor needs it to decide which launches may be replayed
+ * after a readback mismatch, and it cannot derive it from *count: appending the
+ * geometry pair moves the end of the table but not the block, so "count minus
+ * the ECC length" would point past the block's own first launch. */
 int gu_recipe_prepare(const struct gu_family *family, bool ecc_enabled,
-		      struct gu_reg_write **writes, size_t *count);
+		      struct gu_reg_write **writes, size_t *count,
+		      size_t *ecc_start);
 
 #endif

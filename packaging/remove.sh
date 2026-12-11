@@ -130,21 +130,21 @@ DKMSDIR=/usr/src/${PKG}-${VERSION}
 # either. The files `make install-config` staged are listed separately below, as
 # CLI_FILES. Keep this list in step with the install-initramfs target.
 DROPINS=(
-	/etc/modprobe.d/${PKG}.conf
-	/usr/lib/modprobe.d/${PKG}.conf
-	/usr/lib/dracut/dracut.conf.d/${PKG}.conf
-	/usr/share/initramfs-tools/modules.d/${PKG}.conf
-	/usr/share/initramfs-tools/scripts/init-top/${PKG}
-	/usr/share/initramfs-tools/scripts/init-top/${MODULE}
-	/etc/mkinitcpio.conf.d/zz-${PKG}.conf
+	"/etc/modprobe.d/${PKG}.conf"
+	"/usr/lib/modprobe.d/${PKG}.conf"
+	"/usr/lib/dracut/dracut.conf.d/${PKG}.conf"
+	"/usr/share/initramfs-tools/modules.d/${PKG}.conf"
+	"/usr/share/initramfs-tools/scripts/init-top/${PKG}"
+	"/usr/share/initramfs-tools/scripts/init-top/${MODULE}"
+	"/etc/mkinitcpio.conf.d/zz-${PKG}.conf"
 )
 
 # What `make install-config` staged. These are listed apart from DROPINS because
 # they go in their own step below, not in step 2: cleaning the kernel command
 # line sources a100-common.sh out of ${SHAREDIR}/lib, so it has to happen first.
 CLI_FILES=(
-	/usr/sbin/${CLI}
-	${A100_COMMON}
+	"/usr/sbin/${CLI}"
+	"${A100_COMMON}"
 )
 
 kept="removed"

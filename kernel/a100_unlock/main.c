@@ -71,6 +71,37 @@ module_param(p2p, bool, 0444);
 MODULE_PARM_DESC(p2p, "open the PCIe P2P mailbox permissions; read-only, set it on the kernel "
 		     "command line, needs a cold boot (default: on)");
 
+static char *cmp170hx_geometry = "auto";
+module_param(cmp170hx_geometry, charp, 0444);
+MODULE_PARM_DESC(cmp170hx_geometry,
+	"CMP 170HX memory layout: auto, off, 40, 64 or 80; read-only, set it on the kernel "
+	"command line, needs a cold boot (default: auto, which reads the card's own CFG1/LMR)");
+
+static uint cmp170hx_cfg1;
+module_param(cmp170hx_cfg1, uint, 0444);
+MODULE_PARM_DESC(cmp170hx_cfg1,
+	"NV_PFB_FBPA_CFG1 value to write instead of the measured pair; read-only, needs a cold boot "
+	"(default: 0, use the table)");
+
+static uint cmp170hx_range;
+module_param(cmp170hx_range, uint, 0444);
+MODULE_PARM_DESC(cmp170hx_range,
+	"NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE value to write instead of the measured pair; read-only, "
+	"needs a cold boot (default: 0, use the table)");
+
+static int pcie_gen;
+module_param(pcie_gen, int, 0444);
+MODULE_PARM_DESC(pcie_gen,
+	"PCIe generation the link ladder aims at, on the CMP 170HX only: 0 = off (default), 2 = ask for nothing (the ladder starts above Gen2), 3 or 4; "
+	"read-only, set it on the kernel command line, needs a cold boot. The card's own LNKCAP2 "
+	"fuses cap it, and a link the card does not own exclusively is refused outright");
+
+static bool bar1;
+module_param(bar1, bool, 0444);
+MODULE_PARM_DESC(bar1,
+	"grow the CMP 170HX BAR1 to cover its framebuffer; read-only, set it on the kernel "
+	"command line, needs a cold boot (default: off)");
+
 /* Read by the runtime layer on every poll; see runtime/api.h. */
 int a100_mclk_ndiv;
 module_param(a100_mclk_ndiv, int, 0644);
@@ -81,12 +112,13 @@ MODULE_PARM_DESC(a100_mclk_ndiv, "HBM PLL NDIV override, 30..80, 0 = keep the bo
  *
  * It works - measured on a converted A100: 30 s after the last activity the
  * PLL coefficient goes to NDIV 20 and the refresh interval follows - but it
- * buys nothing on this part. The HBM does not train at a low enough voltage for
- * a lower clock to save measurable power, so the only thing the extra
- * transitions add is risk surface: every drop and every restore stops the
- * framebuffer to move the PLL. The feature stays available for anyone who wants
- * it (`a100_hbm_idle_ms=30000`), and 0 is an explicit, documented off switch
- * that a100_hbm_sample() honours by restoring the busy clock and going quiet.
+ * provides no benefit on this part. The HBM does not train at a low enough
+ * voltage for a lower clock to save measurable power, so the only thing the
+ * extra transitions add is risk surface: every drop and every restore stops
+ * the framebuffer to move the PLL. The feature stays available for a user who
+ * wants it (`a100_hbm_idle_ms=30000`), and 0 is an explicit, documented off
+ * switch that a100_hbm_sample() honours by restoring the busy clock and going
+ * quiet.
  *
  * The real opt-in for touching the card at all is still `targets=`: with no
  * target the module returns from init before it enumerates PCI, requests
@@ -274,8 +306,29 @@ static void prepare_family(struct a100_card *card)
 		card->family->p2p = false;
 	if (ecc_mode == 0)
 		card->family->ecc = NULL;
+	/*
+	 * The PCIe ask is narrowed here and never widened. bar1=0 drops the
+	 * decoder writes, and pcie_gen=0 drops the ladder; a non-zero pcie_gen
+	 * picks a rung at or below the one the recipe names, so pcie_gen=3 on a
+	 * recipe that asks for Gen4 is a legitimate "Gen3 is enough" and
+	 * pcie_gen=4 on the A100 recipe is still no ladder at all. That last one
+	 * is the point of testing the recipe's own value instead of assigning:
+	 * the A100's link is the board firmware's, and no parameter on this
+	 * module's command line may turn another device into the experiment.
+	 */
+	if (!bar1)
+		card->family->pcie.bar1 = NULL;
+	if (pcie_gen == 0)
+		card->family->pcie.link_speed = 0;
+	else if (card->family->pcie.link_speed)
+		card->family->pcie.link_speed = min_t(u8, pcie_gen, GU_LINK_GEN_MAX);
 	card->device.family = card->family;
 	card->device.ecc_forced = ecc_mode == 2;
+	card->device.cmp_policy = cmp170hx_geometry;
+	card->device.cmp_cfg1 = cmp170hx_cfg1;
+	card->device.cmp_range = cmp170hx_range;
+	card->device.cmp_geometry = NULL;
+	card->device.cmp_booter_timeout = false;
 }
 
 static void drop_card(struct a100_card *card)
@@ -387,7 +440,24 @@ static void unlock_cards(void)
 			pci_dev_unlock(pdev);
 			continue;
 		}
-		ret = a100_unlock_run(&card->device, &shared, GU_UNLOCK_BOOT);
+		for (;;) {
+			const struct cmp_geometry *geom = card->device.cmp_geometry;
+			const struct cmp_geometry *next;
+
+			ret = a100_unlock_run(&card->device, &shared, GU_UNLOCK_BOOT);
+			next = card->device.cmp_booter_timeout && ret ?
+				cmp170hx_fallback(geom) : NULL;
+			if (!next)
+				break;
+			/* What is being asked for, not what will be written: the
+			 * retry re-reads the card's own two layout words, and a card
+			 * that already decodes at least that wide gets nothing
+			 * written and says so with its own reason= line. */
+			pci_warn(pdev, "a100_unlock: the %s geometry did not boot, asking for one step down at %s\n",
+				 geom ? geom->name : "requested", next->name);
+			card->device.cmp_booter_timeout = false;
+			card->device.cmp_policy = next->name;
+		}
 		pci_dev_unlock(pdev);
 
 		if (ret) {
@@ -396,7 +466,10 @@ static void unlock_cards(void)
 		}
 		pci_info(pdev, "a100_unlock: unlocked\n");
 		card->unlocked = true;
-		if (a100_runtime_add(pdev))
+		/* The runtime layer keeps this pointer: the family copy is what
+		 * the parameters narrowed, it is not freed while the card is
+		 * registered, and nothing writes it after this point. */
+		if (a100_runtime_add(pdev, &card->family->pcie))
 			pci_warn(pdev, "a100_unlock: runtime layer did not attach\n");
 	}
 	a100_unlock_release_shared(&shared);
@@ -483,6 +556,20 @@ static int __init a100_unlock_init(void)
 		pr_warn("a100_unlock: a100_mclk_ndiv=%d is outside 30..80, ignoring it\n",
 			a100_mclk_ndiv);
 		a100_mclk_ndiv = 0;
+	}
+	if (!cmp170hx_policy_valid(cmp170hx_geometry)) {
+		/* Not auto. The default is auto, and on a card whose fuses are
+		 * burned auto means the widest pair this module carries, so a
+		 * malformed value would have requested the largest decode the card
+		 * can take - the opposite of what an unreadable value should
+		 * decide. Write nothing and say so. */
+		pr_warn("a100_unlock: cmp170hx_geometry=\"%s\" is not auto, off, 40, 64 or 80; writing no geometry\n",
+			cmp170hx_geometry);
+		cmp170hx_geometry = "off";
+	}
+	if (pcie_gen && (pcie_gen < GU_LINK_GEN_MIN || pcie_gen > GU_LINK_GEN_MAX)) {
+		pr_warn("a100_unlock: pcie_gen=%d is not 0, 2, 3 or 4, ignoring it\n", pcie_gen);
+		pcie_gen = 0;
 	}
 
 	ret = a100_runtime_init();

@@ -46,7 +46,7 @@ require_fake_root() {
 	esac
 }
 
-# The other way this file could hurt somebody is an A100_ROOT handed to it from
+# The other way this file could affect the host is an A100_ROOT handed to it from
 # outside: every command here must run against a tree this file created itself.
 if [ -n "${A100_ROOT:-}" ]; then
 	printf 'test: A100_ROOT=%s came from the environment; this file injects its own per case\n' \
@@ -56,6 +56,7 @@ fi
 
 PASSED=0
 FAILED=0
+REGISTERED=0
 CURRENT=""
 WORK=$(mktemp -d)
 ROOT=""
@@ -256,6 +257,57 @@ PROBE
 		>"${ROOT}/proc/cmdline"
 }
 
+# --- fixtures for the per-card view -----------------------------------------
+# What the boot was armed with. The module's own targets file mirrors the command
+# line, because that is what a pre-nvidia load ends up holding: the id form
+# resolved to BDFs, an unmatched entry dropped.
+boot_with_targets() {	# <comma separated BDFs>
+	printf 'BOOT_IMAGE=/vmlinuz-%s root=/dev/mapper/root ro quiet a100_unlock.targets=%s a100_unlock.fma=1 a100_unlock.p2p=1 a100_unlock.ecc=2\n' \
+		"${KVER}" "$1" >"${ROOT}/proc/cmdline"
+	printf '%s\n' "$1" >"${ROOT}/sys/module/a100_unlock/parameters/targets"
+}
+
+# The aggregate file is one line with the per-card segments joined by "; ", which
+# is what a100_status_show() in runtime/mclk.c writes. Build it from the card
+# directories instead of appending to it, so the aggregate and the cards cannot
+# drift apart inside a fixture - the readback column parses those separators.
+seed_cards_reset() {
+	: >"${ROOT}/sys/kernel/a100_unlock/status"
+}
+
+seed_aggregate() {
+	local out="" f
+	for f in "${ROOT}"/sys/kernel/a100_unlock/*/status; do
+		[ -f "${f}" ] || continue
+		if [ -n "${out}" ]; then
+			out+="; "
+		fi
+		out+=$(tr -d '\n' <"${f}")
+	done
+	printf '%s\n' "${out}" >"${ROOT}/sys/kernel/a100_unlock/status"
+}
+
+# A card the module took on looks like this from userspace: a kobject directory
+# with its own status line, the same segment in the aggregate file, and an
+# 'unlocked' line in the log. A refused card gets none of the three, which is
+# exactly the shape that let 'status' describe one healthy card as a machine whose
+# three cards were all unlocked.
+seed_registered_card() {	# <bdf> [<field=value> ...]
+	local bdf=$1 line kv
+	shift
+	line=" pci=${bdf} bound=1 d0=1 mclk=1512MHz ndiv=56 mclk_valid=1 ndiv_src=boot idle=0 fma=1 ecc=1 p2p=1 fb_stopped=0 needs_power_cycle=0 resume_lost=0"
+	for kv in "$@"; do
+		line=$(printf '%s\n' "${line}" | sed "s/[[:space:]]${kv%%=*}=[^ ]*/ ${kv}/")
+	done
+	mkdir -p "${ROOT}/sys/kernel/a100_unlock/${bdf}"
+	# No trailing newline: a kobject attribute is filled by scnprintf(), so the real
+	# file does not end in one, and a 'while read' loop silently runs zero times on
+	# such a file. Keep the fixture faithful or it will not catch that class of bug.
+	printf '%s' "${line# }" >"${ROOT}/sys/kernel/a100_unlock/${bdf}/status"
+	seed_aggregate
+	printf 'a100_unlock %s: a100_unlock: unlocked\n' "${bdf}" >>"${DMESG_FILE}"
+}
+
 snapshot() {
 	rm -rf "${ROOT}.snap"
 	cp -a "${ROOT}" "${ROOT}.snap"
@@ -323,6 +375,7 @@ ${CLI_OUT}
 }
 
 run_test() {	# a case that fails must not stop the others
+	REGISTERED=$(( REGISTERED + 1 ))
 	"$@" || true
 }
 
@@ -420,7 +473,7 @@ test_apply_is_idempotent() {
 	local grub_after_cfg
 	grub_after_cfg=$(cat "${ROOT}/boot/grub/grub.cfg")
 	# No --yes here either: with nothing to write there is nothing to ask about,
-	# and a prompt nobody can answer on a pipe would hang the caller.
+	# and a prompt that cannot be answered on a pipe would hang the caller.
 	cli apply
 	case_pass || return
 	expect_contains "${CLI_OUT}" "bootloader needs no change" "the no-change report" || return
@@ -665,6 +718,57 @@ test_status_shows_reboot_pending() {
 	end_case
 }
 
+test_status_names_each_card_the_module_refused() {
+	begin "status shows the cards the module refused instead of the aggregate's rosy one-card reading"
+	new_root
+	boot_with_targets 0000:41:00.0,0000:81:00.0,0000:82:00.0
+	seed_cards_reset
+	seed_registered_card 0000:41:00.0
+	cli status
+	case_pass || return
+	expect_contains "${CLI_OUT}" "1 of 3 targeted card(s) registered" "the count is the headline" || return
+	expect_contains "${CLI_OUT}" "0000:81:00.0" "the missing card is named" || return
+	expect_contains "${CLI_OUT}" "not registered" "and labelled as such" || return
+	# The trap this case exists for: with only the aggregate status file to go on,
+	# every readback row still looked like a machine with working P2P, because the
+	# one surviving card answered for all three.
+	expect_contains "${CLI_OUT}" "p2p=1" "the aggregate on its own still says p2p=1" || return
+	local rows
+	rows=$(printf '%s\n' "${CLI_OUT}" | grep -c 'not registered')
+	expect_eq "${rows}" "2" "both refused cards get their own row" || return
+	ok
+	end_case
+}
+
+test_status_shows_per_card_readings() {
+	begin "status gives each registered card its own reading when the cards disagree"
+	new_root
+	boot_with_targets 0000:41:00.0,0000:81:00.0
+	seed_cards_reset
+	seed_registered_card 0000:41:00.0
+	seed_registered_card 0000:81:00.0 p2p=0 ecc=0 mclk=810MHz
+	cli status
+	case_pass || return
+	local row_a row_b
+	row_a=$(printf '%s\n' "${CLI_OUT}" | grep -E '^ +0000:41:00\.0 ' | head -1)
+	row_b=$(printf '%s\n' "${CLI_OUT}" | grep -E '^ +0000:81:00\.0 ' | head -1)
+	if [ -z "${row_a}" ] || [ -z "${row_b}" ]; then
+		fail "one of the two cards has no row of its own:
+--- output ---
+${CLI_OUT}
+------------"
+		return
+	fi
+	expect_contains "${row_a}" "p2p=1" "the first card keeps its own p2p" || return
+	expect_contains "${row_b}" "p2p=0" "the second shows its own p2p, not the first's" || return
+	expect_contains "${row_b}" "mclk=810MHz" "and its own frequency" || return
+	expect_contains "${CLI_OUT}" "cards differ" "the aggregate column admits the disagreement" || return
+	expect_not_contains "${CLI_OUT}" "not registered" "nothing is missing this time" || return
+	expect_contains "${CLI_OUT}" "2 of 2 targeted card(s) registered" "a complete count needs no warning"
+	ok
+	end_case
+}
+
 test_runtime_knobs_write_sysfs() {
 	begin "runtime knobs land in sysfs at once, persist, and obey --once"
 	new_root
@@ -722,7 +826,7 @@ test_status_runtime_rows_do_not_cry_wolf() {
 	begin "status stays quiet for an unconfigured runtime knob, and converts MHz before comparing"
 	new_root
 	# The module carries its own defaults. With nothing configured, every runtime
-	# row is settled - a row that warns every single boot is a row nobody reads,
+	# row is settled - a row that warns on every boot is a row that stops being read,
 	# and it hides the one warning that matters.
 	printf '0\n'  >"${ROOT}/sys/module/a100_unlock/parameters/a100_mclk_ndiv"
 	printf '0\n'  >"${ROOT}/sys/module/a100_unlock/parameters/a100_hbm_idle_ms"
@@ -811,14 +915,14 @@ FAKE
 }
 
 test_generated_file_extra_token_only_warns() {
-	begin "a token nobody owns in grub.cfg warns instead of looping the restore"
+	begin "an unowned token in grub.cfg warns instead of triggering a restore loop"
 	new_root
 	cli set --fma on
 	cli apply --yes
 	case_pass || return
 	# The foreign token has to come from the generator, not from a hand-edit of
 	# the generated file: update-grub rewrites boot/grub/grub.cfg from scratch on
-	# the next apply, so a line appended here would simply disappear. The fake
+	# the next apply, so a line appended here would disappear. The fake
 	# update-grub injects FAKE_EXTRA_LINUX into the linux line the way a
 	# /etc/grub.d/40_custom entry would.
 	export FAKE_EXTRA_LINUX="a100_unlock.not_ours=7"
@@ -907,6 +1011,207 @@ ${CLI_OUT}
 	end_case
 }
 
+test_pcie_gen_and_bar1_reach_the_bootloader() {
+	begin "set --pcie-gen/--bar1 writes the tokens a cold boot needs"
+	new_root
+	cli set --target 0000:41:00.0 --cmp-cfg1 0x02779000 --cmp-range 0x0000028b \
+		--pcie-gen 4 --bar1 on
+	case_pass || return
+	expect_contains "$(cfg_file)" "A100_UNLOCK_PCIE_GEN=4" "the link ask in the config" || return
+	expect_contains "$(cfg_file)" "A100_UNLOCK_BAR1=on" "the BAR1 ask in the config" || return
+	expect_contains "$(cfg_file)" "A100_UNLOCK_CMP_CFG1=0x02779000" \
+		"a geometry word stays a hex literal" || return
+	cli apply --yes
+	case_pass || return
+	local line
+	line=$(grub_line GRUB_CMDLINE_LINUX)
+	expect_contains "${line}" "a100_unlock.pcie_gen=4" "the ladder token" || return
+	expect_contains "${line}" "a100_unlock.bar1=1" "the resize token" || return
+	expect_contains "${line}" "a100_unlock.cmp170hx_cfg1=0x02779000" \
+		"the geometry word arrives as the number the module parses" || return
+	# Gen 5 is not a rung this ladder has, Gen 1 is below the baseline it
+	# starts from, and both are refusals rather than a silent clamp.
+	cli set --pcie-gen 5
+	case_fail "--pcie-gen 5" || return
+	cli set --pcie-gen 1
+	case_fail "--pcie-gen 1" || return
+	ok
+	end_case
+}
+
+test_verify_judges_the_link_ladder() {
+	begin "verify judges the link ladder and the BAR1 resize from the boot log"
+	new_root
+	cli set --target 0000:41:00.0 --fma on --pcie-gen 4 --bar1 on
+	case_pass || return
+	cli apply --yes
+	case_pass || return
+	# This boot took what was written, so anything verify says about the link
+	# is about the log, not about a config that never arrived.
+	printf 'BOOT_IMAGE=/vmlinuz-%s root=/dev/mapper/root ro quiet pcie_aspm=off pci=noaer a100_unlock.targets=0000:41:00.0 a100_unlock.fma=1 a100_unlock.pcie_gen=4 a100_unlock.bar1=1\n' \
+		"${KVER}" >"${ROOT}/proc/cmdline"
+	printf '0000:41:00.0\n' >"${ROOT}/sys/module/a100_unlock/parameters/targets"
+	printf '4\n' >"${ROOT}/sys/module/a100_unlock/parameters/pcie_gen"
+	printf '1\n' >"${ROOT}/sys/module/a100_unlock/parameters/bar1"
+	: >"${ROOT}/boot/initramfs-${KVER}.img"
+
+	# The ladder's own lines, in the shape pci_info() prints them: the kernel
+	# puts '<driver> <BDF>: ' in front of a message that already starts with
+	# 'a100_unlock: '. Per-card attribution is what is being tested here, so
+	# the fixture has to carry the prefix or the test proves nothing. This is
+	# the full sequence one successful walk prints, including the informational
+	# lines and the Gen2 baseline the CMP recipe trains first (unconditionally,
+	# so it is in every real CMP boot and the classifier has to live with it):
+	# a classifier that only works when the verdict line arrives alone would not
+	# work on a real boot.
+	{
+		printf 'a100_unlock 0000:41:00.0: a100_unlock: stage=link event=baseline-trained gen=2 lnksta=0x10000 port_lnksta=0x10000\n'
+		printf 'a100_unlock 0000:41:00.0: a100_unlock: stage=link event=ladder-start asked=gen4 lnksta=0x10000 port_lnksta=0x10000 port_fuses=gen4 lnkcfg0=0x200000 cya0=0x40000000 plrate=0x240036 ovr=0x6\n'
+		printf 'a100_unlock 0000:41:00.0: a100_unlock: stage=link event=phase-a lnkcfg0=0x41 cya0=0x0 plrate=0x4 ovr=0x1\n'
+		printf 'a100_unlock 0000:41:00.0: a100_unlock: stage=link event=phase-b e1=1 lnkcfg0=0x0 cya0=0x0 plrate=0x0 ce4=0x80000001\n'
+		printf 'a100_unlock 0000:41:00.0: a100_unlock: stage=link event=trained gen=4 lnksta=0x10010 port_lnksta=0x10010\n'
+		printf 'a100_unlock 0000:41:00.0: a100_unlock: stage=link event=ladder-done asked=gen4 ret=0 lnksta_gen=4\n'
+		printf 'a100_unlock 0000:41:00.0: a100_unlock: stage=bar1 event=result ret=0 size_mib=131072 fb_mib=81920 covers_fb=1\n'
+	} >>"${DMESG_FILE}"
+	cli verify
+	case_pass || return
+	expect_contains "${CLI_OUT}" "the link trained at the generation asked for on 0000:41:00.0" \
+		"Gen 4 named per card" || return
+	expect_contains "${CLI_OUT}" "BAR1 is 131072 MiB and covers the framebuffer" \
+		"the resize reported with its size" || return
+	expect_not_contains "${CLI_OUT}" "unclassified stage=link" \
+		"the informational lines are not mistaken for a verdict" || return
+	expect_contains "${CLI_OUT}" "trained this card's link to the Gen2 baseline" \
+		"the boot transaction's own baseline is reported as itself, not as the ladder" || return
+
+	# The same card with the ladder off and BAR1 asked for. The recipe's own
+	# Gen2 baseline is then the only stage=link line the whole boot produces,
+	# and there is no stage=bar1 line either because the transaction never got
+	# that far. Two things to pin here: baseline events must not be read as an
+	# unclassified ladder (before they got their own bucket, this printed
+	# "unclassified stage=link events" for a card that had done exactly what the
+	# recipe says), and an asked-for BAR1 resize with no line behind it must
+	# still be reported.
+	cli set --pcie-gen 0 --bar1 on
+	cli apply --yes
+	printf 'BOOT_IMAGE=/vmlinuz-%s root=/dev/mapper/root ro quiet pcie_aspm=off pci=noaer a100_unlock.targets=0000:41:00.0 a100_unlock.fma=1 a100_unlock.pcie_gen=0 a100_unlock.bar1=1\n' \
+		"${KVER}" >"${ROOT}/proc/cmdline"
+	printf '0\n' >"${ROOT}/sys/module/a100_unlock/parameters/pcie_gen"
+	printf '1\n' >"${ROOT}/sys/module/a100_unlock/parameters/bar1"
+	printf 'a100_unlock 0000:41:00.0: a100_unlock: stage=link event=baseline-trained gen=2 lnksta=0x10000 port_lnksta=0x10000\n' \
+		>"${DMESG_FILE}"
+	printf 'a100_unlock 0000:41:00.0: a100_unlock: unlocked\n' >>"${DMESG_FILE}"
+	cli verify
+	expect_not_contains "${CLI_OUT}" "unclassified stage=link" \
+		"a baseline-only boot is not reported as unclassified" || return
+	expect_contains "${CLI_OUT}" "trained this card's link to the Gen2 baseline" \
+		"and the baseline is what gets reported" || return
+	expect_contains "${CLI_OUT}" "bar1=on but the log has no stage=bar1 line" \
+		"a resize that left no trace is reported as that" || return
+	cli set --pcie-gen 4 --bar1 on
+	cli apply --yes
+	printf 'BOOT_IMAGE=/vmlinuz-%s root=/dev/mapper/root ro quiet pcie_aspm=off pci=noaer a100_unlock.targets=0000:41:00.0 a100_unlock.fma=1 a100_unlock.pcie_gen=4 a100_unlock.bar1=1\n' \
+		"${KVER}" >"${ROOT}/proc/cmdline"
+	printf '4\n' >"${ROOT}/sys/module/a100_unlock/parameters/pcie_gen"
+	printf '1\n' >"${ROOT}/sys/module/a100_unlock/parameters/bar1"
+
+	# The same machine, one boot later, where the top rung would not hold.
+	# The word that matters is which end gave up: this says the card kept the
+	# Gen2 baseline, not that the slot is broken.
+	printf 'a100_unlock 0000:41:00.0: a100_unlock: stage=link event=fallback target=gen4 trained=gen2 lnksta=0x10000 port_lnksta=0x10000\n' \
+		>"${DMESG_FILE}"
+	printf 'a100_unlock 0000:41:00.0: a100_unlock: unlocked\n' >>"${DMESG_FILE}"
+	cli verify
+	expect_contains "${CLI_OUT}" "no rung above Gen2 held on 0000:41:00.0" \
+		"a fall-back is reported as a fall-back" || return
+	expect_not_contains "${CLI_OUT}" "trained at the generation asked for" \
+		"and it is not reported as a success" || return
+
+	# A card behind a switch is not walked at all, and the reason has to be in
+	# the report: "this card cannot do Gen4" and "this card was not asked,
+	# because of its neighbours" are different answers.
+	printf 'a100_unlock 0000:41:00.0: a100_unlock: stage=link event=ladder-skipped reason=link-not-exclusive siblings=1 bridge=0000:40:00.0; the card keeps the link the firmware trained\n' \
+		>"${DMESG_FILE}"
+	printf 'a100_unlock 0000:41:00.0: a100_unlock: unlocked\n' >>"${DMESG_FILE}"
+	cli verify
+	expect_contains "${CLI_OUT}" "the ladder was skipped on 0000:41:00.0" \
+		"a shared link is reported as a shared link" || return
+
+	# A walk that fell back and a walk whose writes never landed are different
+	# failures with different fixes, and the log carries both events at once.
+	# The explanation must take precedence over the symptom; otherwise the
+	# operator inspects the BIOS of a machine whose BIOS was not at fault.
+	{
+		printf 'a100_unlock 0000:41:00.0: a100_unlock: stage=link event=priv-refused wrote=0x6 readback=0x0\n'
+		printf 'a100_unlock 0000:41:00.0: a100_unlock: stage=link event=fallback target=gen4 trained=gen2 lnksta=0x10000 port_lnksta=0x10000\n'
+		printf 'a100_unlock 0000:41:00.0: a100_unlock: stage=link event=ladder-done asked=gen4 ret=-110 lnksta_gen=2\n'
+	} >"${DMESG_FILE}"
+	printf 'a100_unlock 0000:41:00.0: a100_unlock: unlocked\n' >>"${DMESG_FILE}"
+	cli verify
+	expect_contains "${CLI_OUT}" "privileged window was gone on 0000:41:00.0" \
+		"a dropped privileged write is named as the cause" || return
+	expect_not_contains "${CLI_OUT}" "no rung above Gen2 held" \
+		"and the symptom is not reported as the finding" || return
+
+	# The other symptom/explanation pair, and the more serious one: the card's
+	# own config space stopped answering during the retrain. Reporting that as
+	# "no rung held" would direct attention to LnkCap2 of a port that was not
+	# at fault.
+	printf 'a100_unlock 0000:41:00.0: a100_unlock: stage=link event=config-space-lost target=gen4\na100_unlock 0000:41:00.0: a100_unlock: stage=link event=fallback target=gen4 trained=gen2 lnksta=0x0 port_lnksta=0x10000\n' \
+		>"${DMESG_FILE}"
+	printf 'a100_unlock 0000:41:00.0: a100_unlock: unlocked\n' >>"${DMESG_FILE}"
+	cli verify
+	expect_contains "${CLI_OUT}" "config space stopped answering mid-walk on 0000:41:00.0" \
+		"a card that fell off the bus is reported as such" || return
+	expect_not_contains "${CLI_OUT}" "no rung above Gen2 held" \
+		"and the port is not reported as the limit" || return
+
+	# The third symptom/explanation pair, and the one that indicts the kernel
+	# rather than the board: the target speed was written and did not read back,
+	# which on a port pcie_bwctrl is bound to means the other owner of that word
+	# took it back. "No rung held" would then be reported as a verdict about the
+	# slot, when the retrain ran with one end not asking at all.
+	printf 'a100_unlock 0000:41:00.0: a100_unlock: stage=link event=ask-refused want=gen3 card_lnkctl2=0x3 port_lnkctl2=0xc\na100_unlock 0000:41:00.0: a100_unlock: stage=link event=rung-refused target=gen4 rung=gen3 found=gen2 peak_gen=gen2 lnksta=0x10002 plrate=0x240036 ovr=0x8 lnkctl2=0x3 lnkctl3=0x0 port_lnksta=0x10002 port_lnkctl2=0xc port_lnkctl3=0x2 port_fuses=gen4 lnksta2=0x0 port_lnksta2=0x0\na100_unlock 0000:41:00.0: a100_unlock: stage=link event=fallback target=gen4 found=gen2 peak_gen=gen2 trained=gen2 lnksta=0x10002 port_lnksta=0x10002 lnksta2=0x0 port_lnksta2=0x0\n' \
+		>"${DMESG_FILE}"
+	printf 'a100_unlock 0000:41:00.0: a100_unlock: unlocked\n' >>"${DMESG_FILE}"
+	cli verify
+	expect_contains "${CLI_OUT}" "ask did not survive the write on 0000:41:00.0" \
+		"a target speed that did not hold is named as the cause" || return
+	expect_not_contains "${CLI_OUT}" "no rung above Gen2 held" \
+		"and the refusal is not reported as a verdict about the slot" || return
+
+	# The ring buffer scrolled past every verdict but the runtime layer's own
+	# summary line. The available evidence is the ret= that line carries, not "there
+	# is no evidence": -22 (the BAR0 window did not reach the registers we
+	# needed) and -110 (no rung held) are different things to tell the operator.
+	printf 'a100_unlock 0000:41:00.0: a100_unlock: stage=link event=ladder-done asked=gen4 ret=-22 lnksta_gen=0\n' \
+		>"${DMESG_FILE}"
+	printf 'a100_unlock 0000:41:00.0: a100_unlock: unlocked\n' >>"${DMESG_FILE}"
+	cli verify
+	expect_contains "${CLI_OUT}" "ret=-22" "the summary line's own number is reported" || return
+
+	# The live reading, after a driver reload moved the link again: the log
+	# says trained, LnkSta says otherwise, and link_walk=1 says the walk did
+	# run. Only the three together make that a reportable observation.
+	printf 'a100_unlock 0000:41:00.0: a100_unlock: stage=link event=trained gen=4 lnksta=0x10010 port_lnksta=0x10010\n' \
+		>"${DMESG_FILE}"
+	printf 'a100_unlock 0000:41:00.0: a100_unlock: unlocked\n' >>"${DMESG_FILE}"
+	printf 'pci=0000:41:00.0 bound=1 d0=1 mclk=1512MHz ndiv=56 mclk_valid=1 ndiv_src=boot idle=0 fma=1 ecc=1 p2p=1 fb_stopped=0 needs_power_cycle=0 resume_lost=0 link_ask=4 link_walk=1 link_gen=2 bar1_mib=131072' \
+		>"${ROOT}/sys/kernel/a100_unlock/0000:41:00.0/status"
+	seed_aggregate
+	cli verify
+	expect_contains "${CLI_OUT}" "LnkSta reports Gen2, below the Gen4 asked for" \
+		"a link that fell back after the walk is not called a success" || return
+
+	# status shows the same three numbers per card.
+	cli status
+	case_pass || return
+	expect_contains "${CLI_OUT}" "link_gen=2" "the per-card row carries the live generation" || return
+	expect_contains "${CLI_OUT}" "bar1_mib=131072" "and the BAR1 the kernel ended up with" || return
+	ok
+	end_case
+}
+
 test_dry_run_blocks_every_mutation() {
 	begin "--dry-run on set writes neither the config file nor sysfs"
 	new_root
@@ -971,8 +1276,14 @@ run() {
 # shellcheck disable=SC1090
 . "${LIB:?}"
 type a100_boot_strip >/dev/null 2>&1 || die "a100_boot_strip is not in the library"
-declare -f run | grep -q own-run || die "the library replaced this script's run()"
-declare -f die | grep -q 'remove' || die "the library replaced this script's die()"
+# Captured before matching, not piped into grep -q: this fixture runs under
+# pipefail in some invocations, and a producer that takes SIGPIPE makes
+# "present" read as "absent" - which here would blame the library for a
+# clobbering that never happened.
+body=$(declare -f run)
+case ${body} in *own-run*) ;; *) die "the library replaced this script's run()" ;; esac
+body=$(declare -f die)
+case ${body} in *remove*) ;; *) die "the library replaced this script's die()" ;; esac
 step "stripping the ${PKG} parameters"
 if run a100_boot_strip; then
 	:
@@ -1094,27 +1405,38 @@ main() {
 	run_test test_rejects_bad_values
 	run_test test_targets_detect_writes_full_bdfs
 	run_test test_status_shows_reboot_pending
+	run_test test_status_names_each_card_the_module_refused
+	run_test test_status_shows_per_card_readings
 	run_test test_runtime_knobs_write_sysfs
 	run_test test_status_runtime_rows_do_not_cry_wolf
 	run_test test_unset_accepts_both_spellings
 	run_test test_readback_failure_restores_backup
 	run_test test_generated_file_extra_token_only_warns
 	run_test test_verify_and_doctor
+	run_test test_pcie_gen_and_bar1_reach_the_bootloader
+	run_test test_verify_judges_the_link_ladder
 	run_test test_dry_run_blocks_every_mutation
 	run_test test_unprovisioned_machine_still_answers
 	run_test test_boot_strip_from_a_remove_like_script
 
 	echo
-	printf '%d passed, %d failed (%ds)\n' "${PASSED}" "${FAILED}" $(( SECONDS - start ))
+	printf '%d passed, %d failed (%ds, %d registered)\n' \
+		"${PASSED}" "${FAILED}" $(( SECONDS - start )) "${REGISTERED}"
 	if [ "${KEEP}" = "1" ]; then
 		printf 'scratch trees kept under %s\n' "${WORK}"
 	fi
 	if [ "${FAILED}" != 0 ]; then
 		exit 1
 	fi
-	# Every case that reached ok() counted; a case that died early counted nothing.
-	if [ "${PASSED}" -lt 20 ]; then
-		printf 'test: only %d cases passed, which is fewer than this file has\n' "${PASSED}" >&2
+	# Every registered case that reached ok() counted; one that died part way
+	# through, or returned without recording a verdict, counted nothing. The
+	# totals are compared against the registrations rather than against a number
+	# a maintainer has to remember to update, because the failure worth catching here
+	# is a case that silently stopped running at all.
+	if [ "${REGISTERED}" = 0 ] ||
+		[ "$(( PASSED + FAILED ))" != "${REGISTERED}" ]; then
+		printf 'test: %d cases registered, %d passed, %d failed: at least one recorded no verdict\n' \
+			"${REGISTERED}" "${PASSED}" "${FAILED}" >&2
 		exit 1
 	fi
 }

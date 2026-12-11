@@ -1,20 +1,21 @@
-> 事实来源：源码 + 一轮真机实测（2026-12-03，转成 A100 80GB PCIe 的 CMP 170HX，
-> Debian 13 / 6.12.118 / 驱动 615.71.09）。实测记录见
+> 事实来源：源码 + 两轮真机实测（2026-12-03：转成 A100 80GB PCIe 的 CMP 170HX，
+> Debian 13 / 6.12.118 / 驱动 615.71.09；2026-12-05：CMP 原生身份 + 64 GiB 几何 +
+> `--pcie-gen 4`）。实测记录见
 > [VALIDATION.md](VALIDATION.md#实测记录2026-12-03)；本文件里标"未验证"的项才是未测的。
 
 # RISKS — 风险登记册
 
 面向要动这张卡的人。每条给出：**现象 → 影响 → 规避**。
-"现象"是能观测到的信号（dmesg 串、sysfs 读数、命令结果）；本仓库**没有真机数据**，
-所以不承诺任何性能/功耗/带宽量级，只写判据。
+"现象"是能观测到的信号（dmesg 串、sysfs 读数、命令结果）；本仓库**不给出性能量级**
+（没有带宽、功耗或算力的数字），所以只写判据。
 
 风险按严重度排列。观测方法见 [VALIDATION.md](VALIDATION.md)，机制见
 [ARCHITECTURE.md](ARCHITECTURE.md)、寄存器契约见 [FEATURES.md](FEATURES.md)。
-**例外：R17–R20 属宿主侧的配置 CLI（`a100-config`）而不是内核模块**，为了读起来连贯
-它们按主题排在最后，严重度仍标在各自标题里；这一批已在目标机上跑过一轮（见
-[VALIDATION.md §11](VALIDATION.md#11-配置-cli-的验证)），并通过 20 个假根目录里的离线测试。
-需要记住的是：**这一轮只证明它按设计工作，不证明它的设计覆盖了所有发行版和引导器**。
-代码注释只引用 R10/R16a/R16b，
+**例外：R17–R21 属宿主侧的配置 CLI（`a100-config`）与 CMP 侧的 PCIe 操作**，按主题排在
+最后，严重度仍标在各自标题里；R17–R20 已在目标机上完整执行过一轮（见
+[VALIDATION.md §11](VALIDATION.md#11-配置-cli-的验证)），并通过 24 个假根目录里的离线测试。
+该轮验证只证明其按设计工作，不证明设计覆盖所有发行版与引导器。
+代码注释引用 R10/R16a/R16b/R16c/R21，
 所以这里的编号不参与任何排序约定，不要重新编号。
 
 ---
@@ -75,7 +76,7 @@
 - **与社区配方逐条对照（实测一致）**：文档给的 DRAM ECC 写入是
   `ECC_CTRL 0x009a0470 |= 0x41`、`+0x1004 |= 0x200`、`+0x33c |= 0x3`、`+0x084 |= 0x1`，
   globals `0x0017e318 |= 1` / `0x0017e21c |= 1`，由 SEC2 requester 执行（两个 global
-  是 host-write-masked）。我们的 boot 日志逐条对上：`0x9a0470 → 0x20000061`（bit0+bit6）、
+  是 host-write-masked）。本模块的 boot 日志逐条对上：`0x9a0470 → 0x20000061`（bit0+bit6）、
   `0x9a1004 → 0x203`、`0x9a033c → 0x400033`、`0x9a0084 → 0x1`，两个 global 也都置了 bit0。
   **SIDEBAND_EN 意味着全容量**，不是 inline 的 ~1/16 carve。
 
@@ -162,7 +163,7 @@
 - **规避**：怀疑 WPR 残留时，关机并**拔电/断电等待数十秒**再上电（cold boot），
   不要只用 `reboot`。这也是首跑必须物理在场（或有可远程控制的 PDU）的原因。
 
-## R9 · DMA 内存保留（`retained`）与模块钉住
+## R9 · DMA 内存保留（`retained`）与模块引用计数
 
 - **现象**：`a100_unlock: resources retained=… firmware_started=1 quiesced=0`，
   且模块无法卸载（`rmmod` 报 in use）。
@@ -242,14 +243,16 @@
 ## R15 · 转换卡身份前提不成立
 
 - **现象**：`a100_unlock: no supported card at …` 或 `no targeted card present`；
-  或 `lspci -nd ::0302` 看到的不是 `10de:20b5`。
+  或 `lspci -nd ::0302` 看到的身份三个都不沾：`10de:20b5`（A100 80GB PCIe，含刷了
+  正品 A100 VBIOS 的 CMP）、`10de:20c2`、`10de:2082`（两个 CMP 170HX SKU）。
 - **影响**：卡没刷成 A100 VBIOS、熔丝未改、或 `targets` 写错（分隔符必须是逗号、
   ID 必须是完整 BDF 或 `vendor:device` 十六进制不带 `0x`）时，模块什么都不做。
-  CMP 170HX 的 ID **有意不在** `cards[]` 里（那些 ID 只在 gpu-unlock 的卡专用内存几何表下
-  有意义，本模块不写几何表）。
-- **规避**：先把枚举身份验对再谈解锁：确认 VBIOS 是 A100 的 92.00.A0.00.03、
-  确认 `10de:20b5` 与 device ID `0x20b5`，并只把你**亲自验证过**的 ID 写进 `targets`。
-  想临时停用整个模块，把 `targets=` 置空即可。
+  两个 CMP 身份**在** `cards[]` 里，走 CMP 配方；但显存几何、链路梯队、BAR1 扩容
+  三个开关默认全关，所以在 CMP 上只开 `--preset unlocked` 不会碰任何布局寄存器。
+  一张报 `20b5` 的卡上这三个开关会被忽略——自称 A100 的卡没有藏着 FBP 的余地对表可写。
+- **规避**：先把枚举身份验对再谈解锁：确认 VBIOS 是 A100 的 92.00.A0.00.03，
+  并只把你**亲自验证过**的身份写进 `targets`。想临时停用整个模块，把 `targets=`
+  置空即可。
 
 ## R16 · 加载顺序/打包配置错误（静默不干活）
 
@@ -321,6 +324,25 @@
   一句话判据：**`dkms status` 说 installed 不算数，`ls` 能看到 `.ko` 才算。**
 - **判定方法**：`lsmod | grep a100_unlock` 有输出，且 `dmesg | grep 'a100_unlock: unlocked'` 有记录。
 
+### R16c · 平台不给 BAR0，boot 事务开局就 -22（init-top 的预载契约）
+
+- **现象**：`unlock_transaction_claim:... error=-22 ... bars=0x0,0x0,... bar=0`，
+  紧跟 `unlock failed (-22)`；而卡本身没问题——几秒后重新排布桥窗口的组件把 BAR 0
+  分配上了，nvidia 正常绑定到一张**从未解锁**的卡。
+- **成因**：某些平台（尤其带 ReBAR/桥窗口重排 shim 的）在 initramfs 早期还没有
+  BAR0，boot 事务连寄存器窗口都拿不到。这不是卡的问题，是**顺序**问题，所以修复
+  在 init-top 脚本里，不在模块里。
+- **本模块的做法**：`packaging/boot/initramfs-tools-init-top` 在自己的 `modprobe`
+  之前先预载一个 shim（默认 `cmp_rebar_shim`），并在预载成功时做一次**有上限的
+  BAR0 等待**（上限 5 s；没有预载任何 shim 的机器一秒都不等）。
+- **这个开关不在模块参数里**：它用的是裸 token `a100_preload=<a,b>`，
+  `a100_preload=none` 关闭。之所以不是 `a100_unlock.preload=`，是因为模块会为
+  不认识的 `a100_unlock.*` 打一条 unknown parameter，而那条日志在本仓库的口径里
+  等于"模块版本与文档不符"（R16/R16a/R16b 都靠它排障），不该被一个宿主侧开关触发。
+- **代价与判读**：`a100-config` 只管 `a100_unlock.*`，所以这个 token 既不被
+  `apply` 记录、也不被 `verify` 检查。要确认 shim 有没有跑，看
+  `dmesg | grep -i 'rebar\|repack'` 与 init-top 自己的输出，不要从本模块的日志推断。
+
 ---
 
 以下四条是**宿主侧配置 CLI**（`/usr/sbin/a100-config` +
@@ -328,7 +350,11 @@
 改的是这台机器的引导配置和使用习惯，所以按主题排在严重度序列之后。
 命令语义见 [CONFIG.md](CONFIG.md)，验收见
 [VALIDATION.md §11](VALIDATION.md#11-配置-cli-的验证)。
-**这四条都还没在目标机上验证过**——目标机跑过的是加装 CLI 之前的安装流程。
+这四条已在目标机上完整执行过一轮（安装 → `doctor` → `set` → `apply` → 断电 →
+`verify`/`status`，输出记录在 [VALIDATION.md §11](VALIDATION.md#11-配置-cli-的验证)），
+并通过 24 个假根目录里的离线测试。未覆盖的部分是真实 `update-grub` 的产物、真实 sysfs
+权限、以及非 GRUB 的引导器；`verify` 的链路判读分支随那次 Gen4 启动一起走过，
+对 BAR1 的判读（R21）目前只有离线测试依据。
 
 ## R17 · `apply` 会自动修改引导器（高）
 
@@ -392,22 +418,24 @@
   如果确实需要在引导器里长期手工放 `a100_unlock.*` 做调试：**不要放**属于本工具管辖的
   那八个参数名。回读校验拿生成物 `/boot/grub/grub.cfg` 和配置文件比对，
   "没有被配置要求、却出现在生成物里"的**已知参数名**算校验不通过，会触发恢复备份并
-  重新生成（也就是你和 `apply` 反复争抢，而且每次 `apply` 以失败收场）。
+  重新生成（即与该工具反复冲突，且每次 `apply` 以失败结束）。
   只有它**不认识**的 `a100_unlock.<别的名字>` token 才是"只警告、不与之争抢"
-  ——那条留给的是 `/etc/grub.d/40_custom` 里第三方留下的东西，不是给你的调试开关用的。
-  调试用的正确做法仍然是改配置文件（或 `set`）+ `apply`，完事再 `unset` + `apply`。
-  另外，`status` 会在表格之前点名"还留在 `GRUB_CMDLINE_LINUX_DEFAULT` 里的我们的 token"
-  ——那是 `apply` 会删掉的东西，看到这条警告就说明有人在手工写。
-  配置文件本身（`/etc/default/a100-unlock`）**欢迎**手工编辑，但它被严格校验：
-  未知键、非法值、非 `KEY=value` 的行，任何读它的命令都带行号报错退出。
-  这不是不方便，这是它的目的：**一个拼错的键永远进不到引导器**。
+  ——那条留给的是 `/etc/grub.d/40_custom` 中第三方写入的内容，不是本项目的调试开关。
+  调试的正确方式仍然是修改配置文件（或 `set`）+ `apply`，结束后 `unset` + `apply`。
+  此外，`status` 会在表格之前提示"还留在 `GRUB_CMDLINE_LINUX_DEFAULT` 中的本项目 token"
+  ——那是 `apply` 会删除的内容，出现该警告说明存在手工写入。
+  配置文件本身（`/etc/default/a100-unlock`）**允许**手工编辑，但会被严格校验：
+  未知键、非法值、非 `KEY=value` 的行，任何读取它的命令都带行号报错退出。
+  这不是不便，而是设计目的：**拼写错误的键不可能进入引导器**。
 
 ## R19 · 冷启动参数的 sysfs 变成只读，写入不再"看起来成功"（中）
 
 - **现象**：`echo 1 > /sys/module/a100_unlock/parameters/fma`
   报 **`Permission denied`**（`sm_reconfig`、`ecc`、`p2p` 同样）。
-- **成因**：这四个冷启动参数的 `module_param` 权限从可写改成 **`0444`**；
-  `targets` 本来就是 `0444`（这次给它补了描述）。运行期那三个
+- **成因**：这些冷启动参数的 `module_param` 权限从可写改成 **`0444`**；
+  `targets` 本来就是 `0444`（这次给它补了描述）。CMP 那五个
+  （`cmp170hx_geometry`、`cmp170hx_cfg1`、`cmp170hx_range`、`pcie_gen`、`bar1`）从一开始就是
+  `0444`，加起来一共 10 个只读。运行期那三个
   （`a100_mclk_ndiv`、`a100_hbm_idle_ms`、`a100_hbm_idle_ndiv`）仍是 `0644`，照常可写。
 - **影响**：任何靠 `echo ... > /sys/module/a100_unlock/parameters/<冷启动键>`
   来调参数的脚本或习惯都会突然失效。
@@ -417,8 +445,8 @@
   实验已经做了。现在它立刻拒绝，并且拒绝本身就是提示。
 - **规避**：冷启动参数走 `sudo a100-config set --fma on` → `apply` →
   **一次完整断电重启**（见 CONFIG.md §3 的三层生效语义、R10/R8 关于热重启的说明）。
-  运行期参数仍然可以直接写 sysfs，也可以用 `a100-config set`（它同时落盘，
-  加 `--once` 则只写 sysfs 不落盘）。
+  运行期参数仍然可以直接写 sysfs，也可以用 `a100-config set`（它同时写入配置文件，
+  加 `--once` 则只写 sysfs，不写入配置文件）。
   把依赖 `echo` 的旧脚本改掉——**先 `a100-config status` 看真实状态，再决定动什么**。
 - **判定方法**：`ls -l /sys/module/a100_unlock/parameters/` 应是 5 个 `-r--r--r--`
   加 3 个 `-rw-r--r--`（`modinfo -p` 不显示权限位，别拿它核权限）。
@@ -454,3 +482,64 @@
   这一版**也没有 systemd 集成**（没有服务、没有 timer、没有开机自动 verify）。
   把"每次开机后跑一次 `verify`"写进你自己的流程或开机脚本里，否则漂移只会等到
   某次调试时才被发现。
+
+## R21 · 链路梯队与 BAR1 扩容：重训练造成总线中断窗口；BAR1 resize 仍未在真机执行（高）
+
+适用于 `pcie_gen=3|4`、`bar1=on`，以及 **CMP 上那次无条件的 Gen2 基线重训练**
+（配方的 `relink`+`boot_gen=2` 不受这两个开关控制，所以两个都关闭时 boot 事务仍会
+把链路重训练到 Gen2——中断窗口与“桥的配置空间被本模块做过 read-modify-write”这两条
+一样适用）。两者都只作用在 CMP 配方上（`10de:20b5` 的 A100 配方要求的是 0），默认全关。
+
+- **现象（一次中断窗口）**：梯队运行期间该链路上没有任何流量。`stage=link event=walk`
+  （或没有 E1 时的 `event=phase-a`）到 `event=trained`/`event=fallback` 之间的时间窗，正常
+  远低于 1 s，最坏约三十秒（每一档的轮询次数有上限，最多四轮梯队，每轮另加一次 strap 锁存
+  等待与两次 E1 settle，外加收口的那一次 settle）。这个上限是**内核节拍**的函数而不是常数：
+  `msleep()` 向上取整到 tick，HZ=100 的内核会把每一次 10 ms 轮询睡成两个 tick，整段随之翻倍。
+  这段时间内挂在**同一条链路**上的任何设备都看不到设备：不是变慢，是完全不可见。
+- **影响**：
+  1. 如果上游口下面不止这张卡（例如 switch 下游口后面还挂了一块 NVMe 或另一张卡），
+     中断窗口会落在其他设备的 DMA 上。`link_guard()` 因此**主动放弃**并打
+     `stage=link event=ladder-skipped reason=link-not-exclusive siblings=N`；
+     这不是失败，但需要记录没有 Gen4 的原因。
+  2. 上游桥的 `LNKCTL2`/`LNKCTL`/`LNKCTL3` 是读-改-写，而这段只持有**显卡**的 device lock，
+     没有 `pci_cfg_access_lock(bridge)`（内核自己的重训练路径会获取）。代价不是崩溃，
+     而是与并发访问桥配置空间的路径（hotplug、AER）做读-改-写时可能**丢失对方的写入**。
+     这与参考实现（cmpunlocker 的 RM 锁只覆盖 GPU、从不覆盖桥）等价，属于**有意偏离内核惯例**，
+     在此记录而不留给后人重新发现。
+  3. **失败的梯队可能是降级而不是无操作**。`fallback` 会把链路停在“实测达到的最高一档”，
+     从未离开 Gen2 才回 Gen2。如果 BIOS 或驱动本来把这条链路带到了 Gen3，而 phase-A
+     打断后未能恢复，结果比不执行低一档。`event=fallback … trained=genN` 是这个比较的
+     唯一证据，验收时必须读取这个 `trained=`，不能只看系统是否崩溃。
+  4. 一次驱动初始化**只执行一次**，之后 RM、BIOS 或 hotplug 把链路拉回 Gen2 也不会重走
+     （`link_walk=1` 而 `link_gen=2` 就是这个状态）。这是设计：在活流量上执行第二次重训练，
+     是用一个确定的停顿替换一个不确定的停顿。**掉卡不重走梯队**——掉卡意味着链路、供电或
+     固件处于未被刻画的状态，在此基础上再次重训练是在已有故障之上叠加新的变量。处置是断电冷启动。
+- **BAR1 扩容另有一条**：`gu_pcie_bar1_resize()` 成功后调用
+  `pci_assign_unassigned_bus_resources(pdev->bus)`，那会**重排整条二级总线**的资源，
+  所以它只在 boot 事务（驱动尚未绑定）中合法。在交换板子上“任何东西”都包括这张卡同一
+  总线上的其他设备。**该路径至今没有在真机上执行过**：已实测的那台机器 BAR1 窗口由固件
+  预先开启，模块自己的 resize 一步都没有执行。**如果平台已经提供足够大的 BAR1，就保持
+  `bar1=off`**——为已经足够的窗口承担一次未经实测的重排，没有收益。
+- **前提条件（已实测）**：梯队依赖 XVE 特权窗口在 nvidia 驱动 init 之后**仍然开启**。
+  它一旦被 RM 收回，梯队的全部 PHY 侧写都会作废，`event=priv-refused wrote=… readback=…`
+  是这件事的唯一证据；此时要修改的是梯队的**放置时机**，与槽位、线缆或 BIOS 无关。
+- **桥的 `LNKCTL2` 在多数机器上另有所有者**。内核的 `pcie_bwctrl` 会绑定在支持链路带宽
+  通知的下行口上，而它是内核里唯一写该口目标速率的驱动；本模块直接读-改-写同一个字，
+  两者之间没有协调（实测见过端口该字被写成目标速率范围 1..6 之外的值）。
+  **后果不是崩溃而是判读失效**：速率变化只在两端都要求该速率时才可能发生，所以“置
+  Retrain Link 时端口是否正在要求 gen N”若没有读数，紧随其后的拒绝行既可能被读成
+  “槽位拒绝”，也可能只是端口的要求被别人改走了。`event=ask-refused` 就是为这条风险加的
+  读数，它只回答“刚写的值还在不在”。
+- **规避**：
+  1. 首轮只对**一张**卡开启 `pcie_gen=4`，其余卡留在 Gen2 作为对照组；
+     `--pcie-gen` 只能收窄配方要求的那一档，所以同一次启动中 A100 与 CMP 混跑是安全的。
+  2. 先看日志再看带宽：`sudo dmesg | grep 'stage=link'`。带宽 A/B 是“运行在 Gen4”的证据，
+     此前的所有读回只证明“配置成功并被读回”（R8/R10 的区分在这里同样成立）。
+  3. 端到端可能不止一跳。挂在 switch 后面的卡，本模块只训练“switch 下游口 ↔ 卡”这一跳，
+     其上还有独立的链路。`trained gen=4` 而带宽没有提升，正确结论是“路径受限”，
+     不是“Gen4 无效”。
+- **判定方法**：`a100-config verify` 按卡逐条报告 `stage=link`/`stage=bar1` 事件并给出原因；
+  `status` 中 `link_ask=`（是否要求过）、`link_walk=`（本次驱动初始化是否执行过梯队）、
+  `link_gen=`（卡的 `LnkSta` 当前值）、`bar1_mib=`（内核实际分配到的窗口）四个字段各自独立。
+  异常回退：`sudo a100-config set --pcie-gen default --bar1 default` → `apply` → 断电冷启动。
+  这些全是易失寄存器，无需擦除任何持久状态。

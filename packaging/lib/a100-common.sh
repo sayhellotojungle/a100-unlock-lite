@@ -34,10 +34,15 @@ A100_MODULE=a100_unlock
 A100_TOKEN_PREFIX="${A100_MODULE}."
 A100_CONFIG_PREFIX="A100_UNLOCK_"
 
-# The only PCI id this CLI auto-detects. Detection writes full BDFs, not the
-# device id: an id entry names every card of that model and would silently
-# unlock a third one added later (warn_id_wildcards() in kernel/a100_unlock/main.c).
-A100_PCI_ID="10de:20b5"
+# The PCI ids this CLI auto-detects, each named in full. Detection writes full
+# BDFs, not the device id: an id entry names every card of that model and would
+# silently unlock a third one added later (warn_id_wildcards() in
+# kernel/a100_unlock/main.c). The two CMP 170HX ids are exactly the ones
+# kernel/a100_unlock/recipes.c carries a measured geometry pair for; there is no
+# class match and no wildcard, so a GA100 the module has no recipe for stays
+# invisible to detection as well as to the module.
+A100_PCI_IDS=(10de:20b5 10de:20c2 10de:2082)
+A100_PCI_ID=$(IFS=,; printf '%s' "${A100_PCI_IDS[*]}")
 
 # HBM PLL, from kernel/a100_unlock/runtime/internal.h:
 #
@@ -150,7 +155,8 @@ GUIDE
 # ------------------------------------------------------ config keys and values
 # The managed switches, in display order. The config key is A100_UNLOCK_<KEY>,
 # the command-line token is a100_unlock.<param>.
-A100_KEYS=(TARGETS FMA SM_RECONFIG P2P ECC MCLK_MHZ HBM_IDLE_MS HBM_IDLE_NDIV)
+A100_KEYS=(TARGETS FMA SM_RECONFIG P2P ECC MCLK_MHZ HBM_IDLE_MS HBM_IDLE_NDIV
+	CMP_GEOMETRY CMP_CFG1 CMP_RANGE PCIE_GEN BAR1)
 
 # a100_param_name <KEY>: the module parameter exactly as kernel/a100_unlock/main.c
 # declares it. A key outside this table is not ours and is refused.
@@ -164,6 +170,11 @@ a100_param_name() {
 	MCLK_MHZ)       printf 'a100_mclk_ndiv\n' ;;
 	HBM_IDLE_MS)    printf 'a100_hbm_idle_ms\n' ;;
 	HBM_IDLE_NDIV)  printf 'a100_hbm_idle_ndiv\n' ;;
+	CMP_GEOMETRY)   printf 'cmp170hx_geometry\n' ;;
+	CMP_CFG1)       printf 'cmp170hx_cfg1\n' ;;
+	CMP_RANGE)      printf 'cmp170hx_range\n' ;;
+	PCIE_GEN)       printf 'pcie_gen\n' ;;
+	BAR1)           printf 'bar1\n' ;;
 	*)              return 1 ;;
 	esac
 }
@@ -213,6 +224,12 @@ a100_normalize_key() {
 	MCLK_NDIV)          name=MCLK_MHZ ;;
 	TARGET)             name=TARGETS ;;
 	HBM_IDLE_N_DIV)     name=HBM_IDLE_NDIV ;;
+	CMP170HX_GEOMETRY)  name=CMP_GEOMETRY ;;
+	GEOMETRY)           name=CMP_GEOMETRY ;;
+	CMP170HX_CFG1)      name=CMP_CFG1 ;;
+	CFG1)               name=CMP_CFG1 ;;
+	CMP170HX_RANGE)     name=CMP_RANGE ;;
+	RANGE)              name=CMP_RANGE ;;
 	esac
 	printf '%s\n' "${name}"
 }
@@ -359,6 +376,19 @@ a100_validate_value() {
 	HBM_IDLE_NDIV)
 		a100_is_uint "${value}" && [ "${value}" -ge 1 ] && [ "${value}" -le "${A100_NDIV_MAX:-}" ]
 		;;
+	CMP_GEOMETRY)
+		case ${value} in auto|off|40|40g|64|64g|80|80g) return 0 ;; *) return 1 ;; esac
+		;;
+	CMP_CFG1 | CMP_RANGE)
+		[[ ${value} =~ ^0[xX][0-9a-fA-F]{1,8}$ ]]
+		;;
+	PCIE_GEN)
+		a100_is_uint "${value}" || return 1
+		case ${value} in 0|2|3|4) return 0 ;; *) return 1 ;; esac
+		;;
+	BAR1)
+		case ${value} in on|off) return 0 ;; *) return 1 ;; esac
+		;;
 	*)
 		return 1
 		;;
@@ -377,6 +407,11 @@ a100_value_hint() {
 			$(( A100_REF_CLK_MHZ * A100_NDIV_MAX * A100_PLL_MDIV * A100_PLL_PLDIV )) ;;
 	HBM_IDLE_MS)   printf 'milliseconds, 0..%d (0 turns the governor off)\n' "${A100_HBM_IDLE_MS_MAX:-}" ;;
 	HBM_IDLE_NDIV) printf 'NDIV, 1..%d\n' "${A100_NDIV_MAX:-}" ;;
+	CMP_GEOMETRY)  printf 'auto | off | 40 | 64 | 80 (GiB the card decodes)\n' ;;
+	CMP_CFG1)      printf 'hex register value, 0x........ (NV_PFB_FBPA_CFG1)\n' ;;
+	CMP_RANGE)     printf 'hex register value, 0x........ (NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE)\n' ;;
+	PCIE_GEN)      printf '0 (off) | 2 | 3 | 4\n' ;;
+	BAR1)          printf 'on | off\n' ;;
 	*)             printf 'unknown key\n' ;;
 	esac
 }
@@ -402,6 +437,12 @@ a100_token_for() {
 	HBM_IDLE_MS | HBM_IDLE_NDIV)
 		a100_is_uint "${value}" || return 1
 		token=${value}
+		;;
+	CMP_GEOMETRY | CMP_CFG1 | CMP_RANGE | PCIE_GEN)
+		token=${value}
+		;;
+	BAR1)
+		token=$(a100_bool_to_token "${value}") || return 1
 		;;
 	*)
 		return 1
@@ -430,6 +471,10 @@ a100_value_from_token() {
 	HBM_IDLE_MS | HBM_IDLE_NDIV)
 		printf '%s\n' "${value}"
 		;;
+	CMP_GEOMETRY | CMP_CFG1 | CMP_RANGE | PCIE_GEN)
+		printf '%s\n' "${value}"
+		;;
+	BAR1)                    a100_bool_from_token "${value}" || printf '%s\n' "${value}" ;;
 	*) return 1 ;;
 	esac
 }
@@ -638,7 +683,8 @@ write_sysfs_param() {	# <module parameter name> <value>
 
 # The runtime layer's cached summary, a100_status_line() in runtime/mclk.c: one
 # segment per card, "; " separated, carrying pci=, fma=, ecc=, p2p=, idle=,
-# ndiv=, mclk=MHz, mclk_valid= and friends.
+# ndiv=, mclk=MHz, mclk_valid= and friends, plus the two asks that outlive the
+# boot transaction (link_ask=, link_walk=, link_gen= and bar1_mib=).
 A100_STATUS_LINES=()
 
 status_lines() {
@@ -663,12 +709,13 @@ status_lines() {
 }
 
 # status_field <field>: a single value when every card agrees, an explicit
-# "cards differ" otherwise, non-zero when nothing was observed at all. Never a
-# guess: an unobservable field stays unreported and the caller prints "—".
+# "cards differ" otherwise, non-zero when nothing was observed at all. No
+# substitute value is invented: an unobservable field stays unreported and the
+# caller prints "—".
 status_field() {
 	local field=$1
-	# The cached summary lives in A100_STATUS_LINES, filled by the status_lines()
-	# function - reading a variable of the function's name was reading nothing.
+	# A100_STATUS_LINES is the cached summary, filled by status_lines(), so that
+	# call has to come first.
 	status_lines || return 1
 	local -a lines=(${A100_STATUS_LINES[@]+"${A100_STATUS_LINES[@]}"})
 	local line value seen="" count=0 unique=1
@@ -690,6 +737,55 @@ status_field() {
 		return 0
 	fi
 	printf 'cards differ (at least %s)\n' "${seen}"
+}
+
+# Which cards the module actually took on, one full BDF per line. A kobject
+# directory appears under ${A100_SYSFS_DIR} only for a card that made it through
+# probe, and failing to create it fails the whole module load, so this listing is
+# the authoritative count. That matters because the aggregate status file the
+# readback column reads above contains only those cards: on a machine whose
+# targets named three cards and where two were refused before registration, the
+# aggregate still said 'p2p=1' - taken from the one surviving card - and every
+# readback row looked green. Never conclude how many cards are unlocked from it.
+registered_cards() {
+	local d
+	[ -d "${A100_SYSFS_DIR:-}" ] || return 0
+	for d in "${A100_SYSFS_DIR:-}"/*/; do
+		[ -d "${d}" ] || continue
+		basename "${d}"
+	done | sort
+}
+
+# One field from one card's own status file: the same format status_field()
+# parses, but it can answer for a single card, which is the whole point.
+card_field() {	# <bdf> <field>
+	local f="${A100_SYSFS_DIR:-}/$1/status" field=$2 line value
+	[ -f "${f}" ] || return 1
+	# Not a while-read loop, which is what this looked like before it was tested
+	# against a faithful fixture: a kobject attribute's show() ends with no newline,
+	# and read reports EOF on that last unterminated line, so the body never runs and
+	# every field comes back missing. status_lines() reads the aggregate the same way.
+	line=$(tr '\n' ' ' <"${f}") || return 1
+	[[ ${line} =~ (^|[[:space:]])${field}=([^[:space:]]+) ]] || return 1
+	value=${BASH_REMATCH[2]}
+	printf '%s\n' "${value}"
+}
+
+# What this boot was handed as `targets`, one entry per line, read from
+# /sys/module/<module>/parameters/targets. That attribute is the module_param
+# echo of the command-line string, so it is the request, not a resolution:
+# vendor:device entries come back in that form, and an entry that matched no
+# device stays in the file (the module reports those per entry, as
+# 'no supported card at "<entry>"' in main.c). Two uses: a list that differs
+# from the config file means the bootloader and the config drifted apart, and
+# an empty file distinguishes "loaded and inert" from "not loaded at all"
+# (the latter returns 1, because the file does not exist).
+module_targets() {
+	local f="${A100_PARAM_DIR:-}/targets" v
+	[ -f "${f}" ] || return 1
+	v=$(tr -d '[:space:]' <"${f}") || return 1
+	[ -n "${v}" ] || return 0
+	printf '%s\n' "${v}" | tr ',' '\n'
 }
 
 # The read-only BAR0 dump the runtime layer exposes, probe_show() in mclk.c:
@@ -820,21 +916,22 @@ detect_a100_bdfs() {
 	# The class column of 'lspci -Dn' is not looked at: the device id is the
 	# match, and a class check would only add a way to miss a card.
 	# shellcheck disable=SC2034
-	local found=() bdf class id rest want_vendor want_device
-	want_vendor=${A100_PCI_ID%%:*}
-	want_device=${A100_PCI_ID##*:}
+	local found=() bdf class id rest want
 	for line in "${lines[@]}"; do
 		# lspci -Dn: "0000:41:00.0 0302: 10de:20b5 (rev a1)"
 		read -r bdf class id rest <<<"${line}"
 		[ -n "${bdf}" ] && [ -n "${id}" ] || continue
 		id=${id%;}
-		[ "${id,,}" = "${want_vendor,,}:${want_device,,}" ] || continue
-		# Tolerate a domain-less print, normalise to the form the module wants.
-		if [[ ${bdf} =~ ^[0-9a-fA-F]{1,4}:[0-9a-fA-F]{1,2}:[0-9a-fA-F]{1,2}\.[0-7]$ ]]; then
-			found+=("${bdf}")
-		elif [[ ${bdf} =~ ^[0-9a-fA-F]{1,2}:[0-9a-fA-F]{1,2}\.[0-7]$ ]]; then
-			found+=("0000:${bdf}")
-		fi
+		for want in "${A100_PCI_IDS[@]}"; do
+			[ "${id,,}" = "${want,,}" ] || continue
+			# Tolerate a domain-less print, normalise to the form the module wants.
+			if [[ ${bdf} =~ ^[0-9a-fA-F]{1,4}:[0-9a-fA-F]{1,2}:[0-9a-fA-F]{1,2}\.[0-7]$ ]]; then
+				found+=("${bdf}")
+			elif [[ ${bdf} =~ ^[0-9a-fA-F]{1,2}:[0-9a-fA-F]{1,2}\.[0-7]$ ]]; then
+				found+=("0000:${bdf}")
+			fi
+			break
+		done
 	done
 	[ ${#found[@]} -gt 0 ] || return 1
 	printf '%s\n' "${found[@]}" | LC_ALL=C sort -u | paste -sd, -
@@ -1230,11 +1327,11 @@ a100_token_value_for_param() {
 	return 0
 }
 
-# a100_readback_check [expected token...]: the generated file, not the file we
-# wrote, is the evidence. A managed parameter that is missing or carries the wrong
-# value fails; a token outside the managed set only warns, because it is somebody
-# else's (40_custom, for instance) and this tool must not fight it by restoring
-# forever.
+# a100_readback_check [expected token...]: the evidence is the generated file,
+# not the file that was just written. A managed parameter that is missing or
+# carries the wrong value fails; a token outside the managed set only warns,
+# because it belongs to another component (40_custom, for instance) and this
+# tool must not fight it by restoring forever.
 a100_readback_check() {
 	if [ ! -f "${A100_GRUB_CFG}" ]; then
 		a100_warn "no generated bootloader config at ${A100_GRUB_CFG} to read back"

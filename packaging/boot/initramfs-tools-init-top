@@ -11,6 +11,40 @@
 # The module is inert unless a100_unlock.targets= is on the kernel command
 # line, so this is a no-op on a machine without a converted card.
 #
+# ------------------------------------------------------------------ BAR layout
+# A card without a BAR0 cannot be unlocked at all: every register the module
+# writes lives behind that mapping, and unlock_transaction_claim() refuses the
+# card as soon as it sees a short one (pci_resource_len(pdev, 0) below the SEC2
+# falcon window). Where the firmware gives the PCIe tree too small an aperture
+# for a 128 GiB BAR1, the kernel's first allocation pass fails for *every* BAR
+# of the card - "BAR 0 [mem size 0x01000000]: can't assign; no space" - and the
+# boot log then reads
+#
+#   failure unlock_transaction_claim:... error=-22 ... bars=0x0,0x0,... bar=0
+#   unlock failed (-22)
+#
+# while the card itself is fine: whoever repacks the bridge windows does it a
+# few seconds later, the kernel assigns BAR 0 at that point, and nvidia binds
+# to a working card that was never unlocked. That is a boot-order problem, not
+# a card problem, which is why the fix lives here and not in the module.
+#
+# So a ReBAR / bridge-window shim is loaded ahead of our own modprobe. It does
+# its whole job in module_init, which makes a plain modprobe sufficient;
+# `modprobe -q` keeps this a no-op on the machines that have no such module,
+# which is the common case and has no effect. Override the list with the bare
+# kernel token `a100_preload=<a,b>`; `a100_preload=none` turns it off. It is
+# deliberately a bare token and not an `a100_unlock.*` parameter: the module
+# would log an unknown parameter for that, which docs/RISKS.md R16c teaches
+# people to chase as a version mismatch.
+#
+# A bounded wait for BAR0 follows the preload, for a shim that defers the
+# repack rather than doing it in module_init. Nothing waits when no preload was
+# loaded, so a machine with sane firmware pays no time here.
+#
+# The A100_* overrides exist so the test suite can run this script against a
+# fake tree; they are unset on a real boot (AGENTS.md §8: a test that touches
+# the host is worse than no test).
+#
 # Runs under the initramfs' BusyBox ash: POSIX shell only.
 PREREQ=""
 
@@ -26,8 +60,127 @@ prereqs)
 	;;
 esac
 
+SYSFS=${A100_SYSFS:-/sys/bus/pci/devices}
+MODPROBE=${A100_MODPROBE:-modprobe}
+CMDLINE=${A100_CMDLINE:-$(cat /proc/cmdline 2>/dev/null)}
+KMSG=${A100_KMSG:-/dev/kmsg}
+BAR0_WAIT_TRIES=${A100_BAR0_WAIT_TRIES:-5}
+
+# /dev/kmsg, so that next boot's dmesg shows the ordering decision. Appending
+# is what /dev/kmsg asks for (O_APPEND), and it is what keeps more than one
+# line in the file when the tests point this at a regular file. Nowhere to log
+# is not a failure, and nothing here may fail the boot.
+log()
+{
+	echo "a100-unlock init-top: $*" >>"${KMSG}" 2>/dev/null
+}
+
+lower()
+{
+	printf '%s' "$1" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz'
+}
+
+hex()	# strip a leading 0x the way sysfs adds one
+{
+	v=$(lower "$1")
+	printf '%s' "${v#0x}"
+}
+
+colon_count()
+{
+	printf '%s' "$1" | tr -cd ':' | wc -c | tr -d '	 '
+}
+
+# bar0_programmed <BDF>: true once the BAR0 register holds an address. The BAR
+# register is read out of config space instead of trusting the sysfs size,
+# because pci_create_resource_files() skips a blanked resource and is not run
+# again when the core assigns that BAR late: a card that got its BAR0 in the
+# second pass has no resource0 file at all, so the file-based test would wait
+# forever on exactly the cards this is here for. Any BAR0 base this module can
+# use is at least 16 MiB aligned, so the top two bytes being non-zero says the
+# device decodes. bs=1 seeks: sysfs config honours ppos, as setpci scripts rely
+# on. An unreadable config file counts as ready - a card that has vanished is
+# the module's to report, not a reason to stall the boot.
+bar0_programmed()
+{
+	cfg=${SYSFS}/$1/config
+	[ -r "${cfg}" ] || return 0
+	top=$(dd if="${cfg}" bs=1 skip=18 count=2 2>/dev/null |
+		od -An -tx1 2>/dev/null | tr -d ' \n')
+	[ -n "${top}" ] && [ "${top}" != 0000 ]
+}
+
+# bar0_missing <entry>: true when an entry of the module's targets list names a
+# card whose BAR0 is not there yet. Entry forms are recognised exactly as
+# targeted() in main.c does it - two colons are a full BDF, one is a
+# vendor:device pair - and an entry in neither form is not waited for: the
+# module fails closed on it and report_unmatched() says so.
+bar0_missing()
+{
+	t=$1
+	case $(colon_count "${t}") in
+	2)
+		bar0_programmed "${t}" && return 1
+		return 0
+		;;
+	1)
+		want_v=$(hex "${t%%:*}")
+		want_d=$(hex "${t#*:}")
+		for d in ${SYSFS}/*; do
+			[ -r "${d}/device" ] || continue
+			got_v=$(hex "$(cat "${d}/vendor" 2>/dev/null)")
+			got_d=$(hex "$(cat "${d}/device" 2>/dev/null)")
+			[ "${got_v}" = "${want_v}" ] && [ "${got_d}" = "${want_d}" ] || continue
+			bar0_programmed "${d##*/}" || return 0
+		done
+		return 1
+		;;
+	esac
+	return 1
+}
+
+preload=cmp_rebar_shim
+targets=""
+for arg in ${CMDLINE}; do
+	case ${arg} in
+	a100_preload=*)
+		preload=${arg#a100_preload=}
+		;;
+	a100_unlock.targets=*)
+		targets=${arg#a100_unlock.targets=}
+		;;
+	esac
+done
+
+preloaded=""
+if [ "${preload}" ] && [ "${preload}" != none ]; then
+	for m in $(printf '%s\n' "${preload}" | tr ',' ' '); do
+		if ${MODPROBE} -q "${m}" 2>/dev/null; then
+			log "preloaded ${m} for the BAR layout"
+			preloaded="${preloaded} ${m}"
+		fi
+	done
+fi
+
+if [ -n "${preloaded}" ] && [ -n "${targets}" ]; then
+	tries=0
+	waiting=""
+	while [ "${tries}" -lt "${BAR0_WAIT_TRIES}" ]; do
+		waiting=""
+		for t in $(printf '%s\n' "${targets}" | tr ',' ' '); do
+			bar0_missing "${t}" && { waiting=${t}; break; }
+		done
+		[ -n "${waiting}" ] || break
+		tries=$(( tries + 1 ))
+		log "waiting for BAR0 on ${waiting} (${tries}/${BAR0_WAIT_TRIES})"
+		sleep 1
+	done
+	[ -n "${waiting}" ] &&
+		log "BAR0 still unassigned on ${waiting}: the module will refuse it, check the BAR layout"
+fi
+
 # modprobe -q: stay silent when the module is not in this image (a kernel
 # built without it must still boot), and never fail the boot over it.
-modprobe -q a100_unlock
+${MODPROBE} -q a100_unlock
 
 exit 0

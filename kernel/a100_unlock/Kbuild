@@ -9,8 +9,9 @@
 #
 # Link order only decides the order of init/exit calls within the module, so it
 # follows gpu-unlock's ordering for the same names and puts main.o first. The
-# three runtime-layer objects (the tunable memory clock, the HBM idle governor
-# and the BAR0 access gate) live under runtime/ and are listed with that prefix.
+# four runtime-layer objects (the tunable memory clock, the HBM idle governor,
+# the BAR0 access gate and the PCIe link ladder) live under runtime/ and are
+# listed with that prefix.
 
 obj-m += a100_unlock.o
 
@@ -28,14 +29,21 @@ a100_unlock-y := \
 	inforom.o \
 	ecc.o \
 	memory.o \
+	cmp170hx.o \
+	pcie.o \
 	runtime/mclk.o \
 	runtime/hbm.o \
-	runtime/gate.o
+	runtime/gate.o \
+	runtime/link.o
 
 # Kernel APIs that distribution kernels backport independently of their version
 # are probed at build time, the way gpu-unlock does for msi_get_virq() and
-# friends. Add the -D... flags here as the module starts relying on them; the
-# block is empty on purpose so this file has no undocumented dependency on the
-# config of whichever kernel tree happens to be installed.
+# friends. Add the -D... flags here as the module starts relying on them.
+#
+# pci_resize_resource() grew a fourth argument, the set of BARs to leave alone,
+# when resizable-BAR support was reworked, and stable trees backport it
+# independently of their version: probe the prototype rather than the version
+# number. Without the flag the BAR1 resize calls the three-argument form.
+ccflags-y += $(if $(shell grep -s 'int exclude_bars' $(srctree)/include/linux/pci.h),-DGU_RESIZE_EXCLUDE_BARS)
 #
 # ccflags-y += $(if $(shell grep -s 'msi_get_virq' $(srctree)/include/linux/msi.h),-DAU_MSI_GET_VIRQ)

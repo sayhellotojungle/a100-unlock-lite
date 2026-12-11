@@ -242,7 +242,7 @@ run make install-licenses
 # with "Invalid parameters" and leaves no dmesg record at all, so init-top's
 # silent `modprobe -q` dropped the module and the boot transaction never ran,
 # while the same bytes decompressed load fine. Store it uncompressed: the
-# smaller file buys nothing here and costs a silent, hard-to-diagnose failure.
+# smaller file offers no benefit here and risks a silent, hard-to-diagnose failure.
 # MODPATH is set above, together with the existence check that stops this step
 # from being the silent no-op it once was.
 if [ "${DRY_RUN}" -eq 1 ]; then

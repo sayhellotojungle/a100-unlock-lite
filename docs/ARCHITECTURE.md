@@ -1,17 +1,19 @@
-> 事实来源：源码 + 一轮真机实测（2026-12-03，转成 A100 80GB PCIe 的 CMP 170HX，
-> Debian 13 / 6.12.118 / 驱动 615.71.09）。实测记录见
+> 事实来源：源码 + 两轮真机实测（2026-12-03：转成 A100 80GB PCIe 的 CMP 170HX，
+> Debian 13 / 6.12.118 / 驱动 615.71.09；2026-12-05：CMP 原生身份 + 64 GiB 几何 +
+> `--pcie-gen 4`）。实测记录见
 > [VALIDATION.md](VALIDATION.md#实测记录2026-12-03)；本文件里标"未验证"的项才是未测的。
+> **§4b 的 BAR1 resize 路径仍未在真机上执行过**：两台实测机器的 BAR1 窗口都由固件预先开启。
 
 # ARCHITECTURE — 两层结构与执行模型
 
 `a100_unlock` 是**一个模块、两层世界**：
 
 1. **解锁层**（`main.c` / `unlock.c` / `recipes.c` / `payload.c` / `ecc.c` / `inforom.c` /
-   `layout.c` / `memory.c` / `firmware.c` / `falcon.c` / `gfw_eval.c`）：在 initramfs 里、
-   nvidia 绑定**之前**运行，每张卡做**一次 SEC2 Booter 事务**，然后离场。
-2. **运行期层**（`runtime/gate.c` / `mclk.c` / `hbm.c`，接口在 `runtime/api.h`，常量在
+   `layout.c` / `memory.c` / `firmware.c` / `falcon.c` / `gfw_eval.c` / `pcie.c`）：在 initramfs
+   里、nvidia 绑定**之前**运行，每张卡做**一次 SEC2 Booter 事务**，然后离场。
+2. **运行期层**（`runtime/gate.c` / `mclk.c` / `hbm.c` / `link.c`，接口在 `runtime/api.h`，常量在
    `runtime/internal.h`）：nvidia 绑定**之后**才出现，托管 sysfs 的两个旋钮
-   （内存时钟 NDIV、HBM idle governor），与 out-of-tree 驱动共存。
+   （内存时钟 NDIV、HBM idle governor）与**一次**链路梯队（§4b），与 out-of-tree 驱动共存。
 
 两层的分界是**交接（handover）+ 交还（handoff）**：解锁层把卡恢复成它接手时的样子，
 运行期层只通过极少数几个"交接时刻特意留开"的 PLM 触碰 BAR0。
@@ -89,7 +91,7 @@ claim → layout → dma → gfw → preos → fwsec(GA100 早退) → publish
 | 3 | **WPR2 必须被恢复** | 每批最后一槽由执行器写 WPR2 | 卡停留在 WPR 打开状态，nvidia 或 GSP 会拒绝启动 |
 | 4 | **签名回滚**：patch 过的签名区在 `restore-signature` 阶段还原 | `restore-signature` 阶段 | 镜像带着被修改的签名继续被使用，ACR / 启动校验异常 |
 | 5 | **成功不 FLR，失败才 FLR** | `unlock.c` 控制流 | 成功也 FLR → 交还给 nvidia 的是刚重置过的卡 |
-| +1 | **retained / DMA 保留**：固件未静默（`firmware did not stop`）时**不释放** DMA 内存并 `__module_get` 钉住模块 | `handoff` 前的 `check_devres_empty()` | 提前释放 → 仍在跑的 SEC2/GSP 读写已归还页，随机内存损坏 |
+| +1 | **retained / DMA 保留**：固件未静默（`firmware did not stop`）时**不释放** DMA 内存，并用 `__module_get` 使模块不可卸载 | `handoff` 前的 `check_devres_empty()` | 提前释放 → 仍在跑的 SEC2/GSP 读写已归还页，随机内存损坏 |
 
 另外两条属于 host 侧安全：
 
@@ -101,7 +103,7 @@ claim → layout → dma → gfw → preos → fwsec(GA100 早退) → publish
 `runtime/gate.c` 在持 device lock 的前提下按顺序检查六道门，全部通过才允许触碰 BAR0
 （源码注释里就是这个顺序）：
 
-1. `nvidia` 已绑定该设备（否则我们不该出现）——**只在持 device lock 时判定**，
+1. `nvidia` 已绑定该设备（否则本模块不应执行）——**只在持 device lock 时判定**，
    无锁的 `dev->driver` 读被有意去掉（那是指针竞态 + 释放后读 `->name`）；
 2. `pdev->current_state == PCI_D0`；
 3. 设备 runtime-active：用 `pm_runtime_get_if_in_use()` 一次原子地完成
@@ -128,15 +130,62 @@ BAR0 必须至少映射 `A100_BAR0_MIN_LEN = 0x9a4000`，因为要覆盖 FBPA �
   条件（只在 D0 时读），不过六道门。它必须在 `card->lock` 下读并与拆除互斥，否则读会落到
   已解除映射的窗口；读失败统一按 `~0u` / `0xbadf0000` / `0xbad00000` 三种模式标注。
 
+## 4b. CMP 才有的三件事：几何、BAR1、链路
+
+| 事项 | 在哪一层做 | 为什么在那一层 | 怎么回读 |
+|------|-----------|---------------|---------|
+| 内存几何（`NV_PFB_FBPA_CFG1` + `NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE`） | 解锁层，boot 事务尾部的 suffix 写 | 易失寄存器，必须在 RM 之前写；写完 RM 自己按 VBIOS/InfoROM 报容量 | `dmesg` 里 `stage=cmp-geometry name=…`（每卡一行，配对取自该卡自己的 CFG1/LMR） |
+| BAR1 扩容（resizable BAR） | 解锁层，交还之前 | 走内核自己的资源路径（释放资源 → resize → `pci_assign_unassigned_bus_resources()`），那会重排整条二级总线，**只能在还没有人映射窗口时做** | `stage=bar1 event=result … size_mib=… covers_fb=…`，以及运行期 `status` 里的 `bar1_mib=` |
+| Gen3 → Gen4 梯队（先重放 strap，再重放 E1） | 运行期层（`runtime/link.c` → `pcie.c:gu_pcie_gen_up()`） | boot 时写的 PHY strap 会被 RM 自己的 PCIe init（devinit）改写，所以必须在驱动 init **之后**重放；`cmpunlocker` 的实测结论是同一件事 | `stage=link` 一整串事件（下表），以及 `status` 里的 `link_ask=` / `link_walk=` / `link_gen=` |
+
+一轮梯队（每一次 attempt）的顺序是固定的：**重放 strap 表 → 等待锁存 → 重放 E1 → 询问 Gen3
+→ 确认两端都在 Gen3 → 再重放一次 E1 → 询问目标档**。strap 必须重放：驱动的 devinit 会把配方
+写下的影子改回去（`event=ladder-start` 的 `plrate=` / `vsec=` 与 boot 事务写入的值不同，
+`event=phase-a` 之后才一致）。E1 提前到第一个询问之前：参考实现把它放在 Gen3 之后，前提是
+驱动的 init 已经初始化过 PHY，而这个前提无法从卡上读到，所以这里不依赖它。
+`optional host write link-rearm` 行是重放被拒绝时唯一的证据。
+
+`stage=link` 的事件词表，判读一次上机结果所需的信息都在这里：
+
+| 事件 | 含义 |
+|------|------|
+| `baseline-trained` / `baseline-refused` / `baseline-skipped` / `baseline-ignored` | 这四条不属于梯队，属于 boot 事务：CMP 配方无条件带 `relink`+`boot_gen=2`，按配方训练自己的 Gen2 基线，`pcie_gen=0` 也不关闭。`was=` 是写之前固件留下的速率。CMP 每次开机都有一行，既不证明也不否认梯队执行过。`a100-config verify` 将其单列一档，避免把基线读成梯队 |
+| `ladder-start asked= found= lnksta= port_lnksta= card_fuses= port_fuses= lnkcfg0= cya0= plrate= ovr= lnkctl2= lnkctl3= port_*=` | 梯队开始前的读数。`card_fuses=` / `port_fuses=` 是两端各自 `LnkCap2` 速率向量给出的上限；其余是卡内部的 strap 影子与两端的目标速率/均衡请求位。与下一行对比即可判定"驱动 init 之后本模块的 BAR0 写是否仍然有效" |
+| `walk attempt=n/m cya0 rearmed=` / `phase-a …` / `phase-b e1= early=` / `e1-off` | 过程行：第几轮重走、PHY-init 边的重新 arm、两个阶段各自末尾的读回值（`lnkcfg0=`、`cya0=`、`plrate=`、`ovr=` 加上 strap 影子），`early=1` 是第一个询问之前的那一次 E1，`e1-off` 表示 VBIOS 抑制的 PHY-init 没有被重放（Gen3 够用，Gen4 不一定） |
+| `priv-refused wrote= readback=` | `XVE_OVERRIDE` 未写入：特权窗口被驱动收回，PHY 侧写全部作废。需要修改的是**放置时机**，与槽位和 BIOS 无关 |
+| `ask-refused want= card_lnkctl2= port_lnkctl2=` | 刚写入的目标速率没有留在寄存器里（该字另有所有者，端口上通常是 `pcie_bwctrl`）。此时**不置** `Retrain Link`，紧随其后的拒绝行也不能读成"槽位拒绝"（R21） |
+| `trained` / `already-there` / `capped trained=` / `settling held=` | 成功 / 原本已在该档 / 端口封顶（熔丝允许更高，槽位不提供）/ 退到实测达到的最高一档 |
+| `fuse-capped` / `staying-at-gen2` | 卡自身的熔丝上限即此，梯队未启动 |
+| `no-bridge` | 该卡没有上游端口（直挂根总线），不做任何操作 |
+| `ladder-skipped reason=link-not-exclusive` | 上游口下不止这一个设备：重训练会打断该链路上的全部设备，因此放弃（R21） |
+| `rung-refused target= rung= found= peak_gen=` / `rung-lost` / `nothing-above-gen2` / `fallback trained=` | 某一跳未保持，每条都带两端的 `lnksta=`/`lnkctl2=`/`lnkctl3=`。`peak_gen=` 是整轮里出现过的最高速率：等于 `found=` 说明链路从未离开原档，更高说明动过又被拉回。`fallback` 会把链路停在**实测达到的最高一档**，从未离开 Gen2 时才回 Gen2 |
+| `config-space-lost target=` | 重训练中途卡的配置空间不再应答（读回全 1）。此时"哪一级未保持"已无法判断，设备已从总线消失；处置是断电冷启动 |
+| `ladder-done asked= ret= lnksta_gen=` | 运行期层的收口行。日志被覆盖后，`ret=` 是仍然可得的最后判据 |
+
+三条设计约束（均为刻意设计）：
+
+- **一次驱动初始化只走一次**。绑回/解绑边界会重新 arm（`a100_link_reset()`），但之后不再重试：
+  重训练是总线中断窗口，掉卡之后再补一次梯队是在已有故障之上叠加新的变量。掉卡的处置是断电冷启动。
+- **串行**。`a100_link_walk_lock` 保证整机同时只有一个梯队。多卡共享一颗 switch 时，链路各自独立
+  而 switch 是同一个器件，没有公开依据说明两个下游口同时重训练会怎样；此外一次只处理一张卡，
+  启动日志才能按卡归因。
+- **只收窄不放宽**。`pcie_gen=` 只能把配方要的那一档压低，不能抬高：`prepare_family()` 里
+  `min_t(u8, pcie_gen, GU_LINK_GEN_MAX)`，且配方要 0（A100）时保持 0。同一份二进制在混合机器上
+  因此不会把 A100 的链路推到比配方更高的地方。
+
 ## 5. 多卡与固件 interning
 
-- **卡表**：`static const struct gu_card cards[]`，目前只有一条目——
-  A100 80GB PCIe（`.device = 0x20b5`, `.chip = 0x170`, `.family = &ga100_a100`）。
-  CMP 170HX 的 ID **有意不存在**：那些 ID 只在 gpu-unlock 的卡专用内存几何表下有意义，
-  而本模块从不写几何表。已刷 A100 VBIOS 的 170HX 会以 `10de:20b5` 枚举，落在这唯一条目上。
+- **卡表**：`static const struct gu_card cards[]` 三条目——A100 80GB PCIe（`0x20b5`）与两个
+  CMP 170HX SKU（`0x20c2`、`0x2082`），都用 `chip = 0x170`，前两条走 `ga100_a100`，后两条走
+  `ga100_cmp`。**按完整 device id 指定，没有通配**：通配会把以后新增的卡一并解锁。已刷真 A100
+  VBIOS 的 170HX 会以 `10de:20b5` 枚举，落在 A100 条目上，因此**不写几何表**——报告为 A100 A100 的
+  的卡没有未列出的 FBP 配对可写。CMP 条目的几何配对按卡取自其自身的 CFG1/LMR，表中没有配对
+  时不写入任何内容（`cmp170hx_select()`）。
 - **recipe 只读共享**：`gu_family` / 各寄存器表都是 `const`，同型号多卡共用同一份表；
-  `struct a100_card` 里的 family 指针指向它，模块参数（`fma`/`sm_reconfig`/`ecc`/`p2p`）在每次事务前
-  **收窄**出副本，不去改表本身。
+  `struct a100_card` 里持有一份**可写副本**（`add_card()` 里 kzalloc + 结构赋值），模块参数
+  （`fma`/`sm_reconfig`/`ecc`/`p2p`，以及 `pcie_gen`/`bar1`）在每次事务前把它**收窄**成这张卡的
+  策略，不去改表本身。`pcie_gen` 的收窄只会压低、永不抬高配方要的那一档，所以校验参数
+  （`a100_unlock_init()`）先于建卡是必须的，顺序反了就会静默截断。
 - **固件 interning**：模块级 `struct a100_unlock_shared shared` 持有共享固件资源，
   四个 `MODULE_FIRMWARE`（`gsp_tu10x.bin`、`gsp_boot_ga100.bin`、
   `gsp_boot_desc_ga100.bin`、`booter_load_ga100.bin`，位于
